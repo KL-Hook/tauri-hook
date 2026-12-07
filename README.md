@@ -1,0 +1,171 @@
+# QT-Hook 技术文档
+
+> `tauri-hook` 使用 Tauri 2、Rust、React、TypeScript、Vite、Tailwind CSS v4 与 shadcn/ui UI SDK。应用启动后打开 QT-Hook 设置页。
+
+## 目录结构
+
+```text
+.
+├── index.html                         # Vite HTML 入口，加载 src/main.tsx
+├── package.json                       # 前端依赖和 bun 脚本
+├── bun.lock                           # Bun 锁文件
+├── components.json                    # shadcn 配置：ui-sdk / rhea / lucide
+├── vite.config.ts                     # React、Tailwind Vite 插件、Tauri 开发端口
+├── src/
+│   ├── main.tsx                       # React 根入口
+│   ├── App.tsx                        # 侧栏、页面导航、设置界面、窗口控件
+│   ├── App.css                        # OKLCH 明暗主题、窗口拖动区和全局样式
+│   ├── lib/i18n.ts                    # 18 种语言、翻译和系统语言匹配
+│   ├── lib/utils.ts                   # shadcn 类名工具
+│   ├── components/icons/              # QT-Hook Logo 和 SVG 图标
+│   └── components/ui/                 # shadcn/ui UI SDK 组件
+└── src-tauri/
+    ├── Cargo.toml                     # Rust crate、Tauri 和桌面依赖
+    ├── Cargo.lock                     # Rust 依赖锁文件
+    ├── tauri.conf.json                # 窗口、Vite 命令、资源和打包配置
+    ├── capabilities/default.json      # 主窗口最小权限清单
+    ├── build.rs                       # tauri_build::build()
+    ├── src/main.rs                    # 桌面可执行程序入口
+    ├── src/lib.rs                     # Rust commands、网络测试、托盘与启动设置
+    └── icons/                          # 应用及平台图标
+```
+
+UI 基础配置已在 `components.json` 中确认：`ui-sdk-rhea`、Tailwind CSS v4、Lucide。组件位于 `src/components/ui/`，全局主题变量在 `src/App.css`。
+
+## 环境与命令
+
+本项目使用 **Bun** 管理前端依赖。当前已核对的工具版本：Bun 1.4.2、Tauri CLI 2.13.0、Rust 1.100.1。
+
+在仓库根目录运行：
+
+```bash
+# 安装前端依赖
+bun install --frozen-lockfile
+
+# Vite 前端开发服务器（Tauri 配置的固定端口是 1420）
+bun run dev
+
+# 同时启动 Vite 和 Tauri 原生窗口
+bun run tauri dev
+
+# TypeScript 类型检查并构建 Vite 前端
+bun run build
+
+# Tauri debug 编译，不生成平台安装包
+bun run tauri build --debug --no-bundle
+
+# Rust 检查与测试
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+```
+
+Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 已配置为 `bun run dev` / `bun run build`。开发服务器使用 `http://localhost:1420`，`strictPort: true`：如果端口已被其他 Vite 进程占用，`tauri dev` 会因为 Vite 命令锁而退出。请先停止占用该项目端口的 Vite/Tauri 实例，再启动，不要同时启动多个同项目 dev server。
+
+## 前端结构和界面行为
+
+- `src/main.tsx` 将 `App` 挂载到 `#root`。
+- `src/App.tsx` 通过 `SidebarProvider` 管理桌面侧栏和窄窗口抽屉。
+- 语言和主题同在「外观」区，其余设置按「启动与托盘」「网络连接」「运行与性能」分组。
+- 主界面方向保持 `ltr`，包括阿拉伯语；阿拉伯语文本本身仍以阿拉伯文显示。这是刻意避免整个桌面侧栏和窗口控件镜像。
+- `src/lib/i18n.ts` 有 18 个 locale：英语、简繁中文、日语、韩语、法语、德语、西班牙语、葡萄牙语、俄语、阿拉伯语、印地语、土耳其语、越南语、泰语、印尼语、意大利语和荷兰语。语言首次根据 `navigator.languages` 匹配，未匹配时回退英语；用户选择保存在 `localStorage`。
+- 主题支持 `system`、`light`、`dark`；初次默认跟随系统，手动选择保存在 `localStorage`。
+- 其他前端偏好以 `qt-hook-preferences` 保存在 `localStorage`。自动启动、托盘和硬件加速的权威状态来自 Rust 命令及桌面设置文件，不能仅以 localStorage 判断。
+- UI 使用 shadcn 的 UI SDK `Select`、`Switch`、`ToggleGroup`、`Sidebar` 等组件；UI SDK 的下拉菜单以内嵌 popover 渲染。
+
+## 设置功能与实际生效范围
+
+| 设置 | 当前行为 | 位置/限制 |
+|---|---|---|
+| 界面语言 | 18 种语言切换，刷新后保留 | `src/lib/i18n.ts`、`localStorage` |
+| 主题 | 跟随系统、浅色、深色，系统主题变化会实时更新 | `src/App.tsx`、CSS 变量在 `src/App.css` |
+| 记住窗口大小 | 恢复上次正常窗口尺寸和最大化状态 | 默认关闭。关闭到托盘或退出时保存，不记录窗口位置 |
+| 开机自动启动 | 通过 `tauri-plugin-autostart` 注册或注销，完成后读取系统状态 | 获取系统状态失败时禁用开关 |
+| 显示托盘图标 | 通过 Rust 保存并创建/隐藏 TrayIcon | 依赖当前 OS 桌面及系统托盘服务；启动失败时选项会禁用 |
+| 启动时最小化到托盘 | 已保存；下次创建窗口时如托盘已启用，则先将窗口隐藏 | 重新启动应用后生效 |
+| 关闭时最小化到托盘 | 关闭请求时隐藏窗口、阻止进程退出 | 需要托盘存在且启用了托盘图标 |
+| 代理模式 | 自动、关闭或手动 HTTP/HTTPS 代理 | 仅作用于应用的 Rust 请求。Linux 自动模式读取进程的代理环境变量。手动地址仅接受无凭据的代理端点 |
+| 测试连接 | 使用已保存的代理向 `https://example.com/` 发送 HEAD 请求，区分超时、建立连接失败与 HTTP 状态错误 | 仅桌面 Tauri 内执行，8 秒超时 |
+| 允许访问本地网络地址 | 关闭时 DNS 解析结果会过滤非公网 IP | 只保护 Rust 连接测试的域名解析；不授予通用网络访问或防火墙能力 |
+| 禁用硬件加速 | Linux 在启动 WebKit 前选用兼容渲染路径，再应用 `HardwareAccelerationPolicy::Never` | 重启应用后生效。仅 Linux 显示该设置 |
+| 连接测试期间保持系统唤醒 | 在网络测试期间创建 `keepawake` guard，测试结束即释放 | 位于「连接测试选项」 |
+
+**本地网络访问的安全边界：** 关闭本选项时，Rust `reqwest` 连接测试采用受限 DNS resolver。代理模式继续生效，代理端可能独立解析并连接目标。公有地址过滤用于减少访问 loopback、私有、link-local、组播、保留 IPv4 与非全球单播 IPv6 地址的风险；这并不是覆盖所有特殊 IPv6 前缀的通用防火墙，生产环境仍建议在网络策略层强制限制出站范围。
+
+## Tauri commands 与调用契约
+
+Rust 命令定义在 `src-tauri/src/lib.rs`，集中由 `tauri::generate_handler!` 注册。前端通过 `@tauri-apps/api/core` 的 `invoke` 调用。
+
+| Command | 参数 | 返回 | 作用 |
+|---|---|---|---|
+| `desktop_settings` | 无 | `DesktopSnapshot` | 返回托盘设置、托盘是否成功创建、当前平台硬件加速设置支持状态、autostart 状态 |
+| `save_desktop_settings` | `{ settings: DesktopSettings }` | `DesktopSettings` | 校验并保存代理配置、窗口尺寸偏好、托盘和硬件加速设置，返回规范化后的设置 |
+| `set_launch_at_startup` | `{ enabled: boolean }` | `boolean` | 更新开机启动配置后，返回系统报告的实际状态 |
+| `test_connection` | `{ allowLocalNetwork: boolean, keepAwake: boolean }` | `number`，毫秒 | 对固定 HTTPS 服务进行带超时网络连通性测试 |
+
+前端调用示例（参数名以 Tauri v2 的 camelCase serde/command 映射为准）：
+
+```ts
+import { invoke } from "@tauri-apps/api/core";
+
+const settings = await invoke<DesktopSnapshot>("desktop_settings");
+await invoke("set_launch_at_startup", { enabled: true });
+await invoke("save_desktop_settings", {
+  settings: {
+    rememberWindowSize: false,
+    showTrayIcon: true,
+    minimizeToTrayOnStartup: false,
+    minimizeToTrayOnClose: true,
+    disableHardwareAcceleration: false,
+    proxy: { mode: "auto" },
+  },
+});
+const milliseconds = await invoke<number>("test_connection", {
+  allowLocalNetwork: true,
+  keepAwake: false,
+});
+```
+
+网络测试固定请求 `https://example.com/`。Rust 命令用结构化错误报告超时、连接失败和非成功 HTTP 状态等情况。成功时返回毫秒耗时。
+
+### Rust 设置文件
+
+桌面设置保存在 Tauri `app_config_dir()/desktop-settings.json`。每次更新先写入临时文件，再用重命名替换目标文件。应用标识保持 `top.hook`，旧版与新版可能共用本地桌面设置。旧桌面设置缺少 `proxy` 字段时默认使用自动模式。语言、主题和连接测试偏好另存于 WebView 的 `localStorage`，是否沿用取决于 WebView 数据目录和来源地址。
+
+## 无边框窗口、托盘与 capability
+
+`src-tauri/tauri.conf.json` 配置了 `decorations: false`、800×600 默认尺寸和 560×400 最小尺寸。`src/App.tsx` 的标题栏用 `startDragging` 和双击最大化实现窗口拖动/最大化；右侧控件调用 minimize、toggleMaximize、close。`src-tauri/capabilities/default.json` 将前端窗口权限限定到 `main`。托盘和自启动由 Rust 处理，前端通过项目自己的 commands 访问自启动状态。
+
+Rust 侧 TrayIcon id 为 `qt-hook-tray`，菜单包含「显示 / 隐藏」和「退出」。首次使用英文。手动选择界面语言后，托盘在下次启动时应用该语言。在派发托盘左键点击事件的平台上，左键可以切换窗口的显示与隐藏。Tauri 的默认 Linux 托盘实现依赖菜单来恢复窗口。托盘创建失败时应用继续启动，但托盘相关设置会禁用；使用 Linux 时须确保桌面环境提供可工作的 StatusNotifier/libayatana/AppIndicator 托盘服务。关闭窗口后隐藏只在托盘有效且对应选项启用时生效。
+
+Linux 出现白屏或绘制异常时，可从终端运行 `tauri-hook --disable-hardware-acceleration`。该参数只作用于本次启动，并直接显示主窗口，即使已配置静默启动。开发构建可用 `./src-tauri/target/debug/tauri-hook --disable-hardware-acceleration`。
+
+## 网络和权限模型
+
+- Rust 网络测试使用 `reqwest 0.13`、Rustls 与系统代理 feature。
+- 网络请求只在用户触发“测试连接”时发出；传入 command 的窗口限定为 `main`。
+- `allowLocalNetwork=false` 时对测试目标使用公网地址过滤 resolver；当前该开关并不拦截 UI WebView 或其他未来 Rust command 的网络访问。
+- 项目没有注册 Tauri filesystem、shell 或 arbitrary process plugin；系统代理由 Rust 网络 client 按配置支持。
+- `csp` 当前为 `null`。部署到不可信内容环境前，应重新评估 Content Security Policy 和可访问的网络目标范围。
+
+## 测试与故障排查
+
+1. **前端类型/构建：** `bun run build`。检查输出中的第一条 TypeScript 或 Vite 错误。
+2. **Rust lint：** `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`。
+3. **Rust 测试：** `cargo test --locked --manifest-path src-tauri/Cargo.toml`。
+4. **Tauri debug 构建：** `bun run tauri build --debug --no-bundle`。目标平台依赖缺失时先检查 `bun run tauri info`、`rustc --version`、系统 WebView 和 Linux GTK/WebKit 开发包。
+5. **`vite` 锁冲突：** 若出现 “Found another Vite dev process for this project”，先检查是否已有本项目 `bun run dev` / `tauri dev` 实例运行；不要为绕过锁而无条件启用 `--bypass-lock`。
+6. **Linux 托盘不可见：** 查看 Tauri 启动日志中 `QT-Hook tray unavailable`，并确认桌面有 AppIndicator/StatusNotifier 服务。若无托盘服务，窗口仍可运行，但托盘/最小化到托盘选项不可用。
+7. **网络测试失败：** 先分辨 DNS、代理、超时与 HTTP status；检查系统代理配置和访问 `example.com:443` 的能力。若关闭“允许访问本地网络地址”，测试会对本机 DNS 解析结果过滤非公网地址，已保存的代理模式仍然生效。
+8. **原生桌面自动化：** 在当前不支持窗口捕获的 Wayland compositor 上，Computer Use 的截图验证可能不可用；此时不要声称已完成原生交互截图验证。
+
+## 已知范围与后续事项
+
+- Settings 的系统集成项是桌面专属，浏览器预览会禁用这些开关和网络测试。
+- 安装包产品名和 Cargo/npm 包名是 `tauri-hook`，窗口标题为 `QT-Hook`。应用标识 `top.hook` 与旧项目一致。
+
+## 实现参考
+
+- Firefox 的连接设置为自动、直连和手动代理的交互提供参考。 [Firefox 源码](https://github.com/mozilla-firefox/firefox/blob/main/browser/locales/en-US/browser/preferences/connection.ftl)
+- Clash Verge Rev 的桌面集成把自启动和静默启动分开，并读取系统的实际自启动状态。 [Clash Verge Rev 源码](https://github.com/clash-verge-rev/clash-verge-rev/blob/4dc515ba/src-tauri/src/core/sysopt.rs)
+- VS Code 提供重启生效的 GPU 排障设置与启动参数。 [VS Code 文档](https://code.visualstudio.com/updates/v1_40#_disable-gpu-acceleration)
+- PowerToys Awake 在唤醒任务结束后恢复系统电源行为。 [PowerToys 文档](https://learn.microsoft.com/windows/powertoys/awake)
