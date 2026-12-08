@@ -14,7 +14,7 @@
 ├── src/
 │   ├── main.tsx                       # React 根入口
 │   ├── App.tsx                        # 侧栏、页面导航、设置界面、窗口控件
-│   ├── App.css                        # OKLCH 明暗主题、窗口拖动区和全局样式
+│   ├── App.css                        # OKLCH 深色配色、窗口拖动区和全局样式
 │   ├── lib/i18n.ts                    # 18 种语言、翻译和系统语言匹配
 │   ├── lib/utils.ts                   # shadcn 类名工具
 │   ├── components/icons/              # QT-Hook Logo 和 SVG 图标
@@ -65,10 +65,10 @@ Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 已配置为 `bun run dev` /
 
 - `src/main.tsx` 将 `App` 挂载到 `#root`。
 - `src/App.tsx` 通过 `SidebarProvider` 管理桌面侧栏和窄窗口抽屉。
-- 语言和主题同在「外观」区，其余设置按「启动与托盘」「网络连接」「运行与性能」分组。
+- 语言和配色同在首个设置区，其余设置按「启动与托盘」「网络连接」「运行与性能」分组。
 - 主界面方向保持 `ltr`，包括阿拉伯语；阿拉伯语文本本身仍以阿拉伯文显示。这是刻意避免整个桌面侧栏和窗口控件镜像。
 - `src/lib/i18n.ts` 有 18 个 locale：英语、简繁中文、日语、韩语、法语、德语、西班牙语、葡萄牙语、俄语、阿拉伯语、印地语、土耳其语、越南语、泰语、印尼语、意大利语和荷兰语。语言首次根据 `navigator.languages` 匹配，未匹配时回退英语；用户选择保存在 `localStorage`。
-- 主题支持 `system`、`light`、`dark`；初次默认跟随系统，手动选择保存在 `localStorage`。
+- 界面固定使用深色主题，配色默认中性灰，选择保存在 `localStorage`。
 - 其他前端偏好以 `qt-hook-preferences` 保存在 `localStorage`。自动启动、托盘和硬件加速的权威状态来自 Rust 命令及桌面设置文件，不能仅以 localStorage 判断。
 - UI 使用 shadcn 的 UI SDK `Select`、`Switch`、`ToggleGroup`、`Sidebar` 等组件；UI SDK 的下拉菜单以内嵌 popover 渲染。
 
@@ -77,7 +77,7 @@ Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 已配置为 `bun run dev` /
 | 设置 | 当前行为 | 位置/限制 |
 |---|---|---|
 | 界面语言 | 18 种语言切换，刷新后保留 | `src/lib/i18n.ts`、`localStorage` |
-| 主题 | 跟随系统、浅色、深色，系统主题变化会实时更新 | `src/App.tsx`、CSS 变量在 `src/App.css` |
+| 配色 | 七种深色配色，选择后即时应用 | `src/App.tsx`、CSS 变量在 `src/App.css` |
 | 记住窗口大小 | 恢复上次正常窗口尺寸和最大化状态 | 默认关闭。关闭到托盘或退出时保存，不记录窗口位置 |
 | 开机自动启动 | 通过 `tauri-plugin-autostart` 注册或注销，完成后读取系统状态 | 获取系统状态失败时禁用开关 |
 | 显示托盘图标 | 通过 Rust 保存并创建/隐藏 TrayIcon | 依赖当前 OS 桌面及系统托盘服务；启动失败时选项会禁用 |
@@ -129,7 +129,7 @@ const milliseconds = await invoke<number>("test_connection", {
 
 ### Rust 设置文件
 
-桌面设置保存在 Tauri `app_config_dir()/desktop-settings.json`。每次更新先写入临时文件，再用重命名替换目标文件。应用标识保持 `top.hook`，旧版与新版可能共用本地桌面设置。旧桌面设置缺少 `proxy` 字段时默认使用自动模式。语言、主题和连接测试偏好另存于 WebView 的 `localStorage`，是否沿用取决于 WebView 数据目录和来源地址。
+桌面设置保存在 Tauri `app_config_dir()/desktop-settings.json`。每次更新先写入临时文件，再用重命名替换目标文件。应用标识保持 `top.hook`，旧版与新版可能共用本地桌面设置。旧桌面设置缺少 `proxy` 字段时默认使用自动模式。语言、配色和连接测试偏好另存于 WebView 的 `localStorage`，是否沿用取决于 WebView 数据目录和来源地址。
 
 ## 无边框窗口、托盘与 capability
 
@@ -169,3 +169,7 @@ Linux 出现白屏或绘制异常时，可从终端运行 `tauri-hook --disable-
 - Clash Verge Rev 的桌面集成把自启动和静默启动分开，并读取系统的实际自启动状态。 [Clash Verge Rev 源码](https://github.com/clash-verge-rev/clash-verge-rev/blob/4dc515ba/src-tauri/src/core/sysopt.rs)
 - VS Code 提供重启生效的 GPU 排障设置与启动参数。 [VS Code 文档](https://code.visualstudio.com/updates/v1_40#_disable-gpu-acceleration)
 - PowerToys Awake 在唤醒任务结束后恢复系统电源行为。 [PowerToys 文档](https://learn.microsoft.com/windows/powertoys/awake)
+
+## 下载界面原型
+
+侧边栏包含「下载」「插件」「依赖」和底部「设置」。下载页参考设计稿：顶部链接输入（内嵌剪贴板粘贴）、文字添加和批量链接弹窗、媒体类型/清晰度/格式选项、队列状态筛选及底部固定操作栏；仅在内存中维护尚未执行的链接草稿。真实下载引擎、插件仓库、依赖管理、定时任务和预览图尚未接入；未实现的操作保持禁用，不会发起网络下载。

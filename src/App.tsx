@@ -6,12 +6,12 @@ import {
   type MouseEvent,
 } from "react";
 import {
+  Download,
+  Package,
+  Puzzle,
   Maximize2,
   Minus,
-  Moon,
-  Monitor,
   Settings,
-  Sun,
   X,
   CircleHelp,
   LoaderCircle,
@@ -45,18 +45,21 @@ import {
   SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   languages,
   resolveSystemLanguage,
   translations,
   getSettingsMessages,
+  getDownloadMessages,
+  colorSchemeMessages,
   type LanguageCode,
 } from "@/lib/i18n";
+import { DownloadPage, type DownloadTask } from "@/DownloadPage";
+import { DependenciesPage } from "@/DependenciesPage";
 import "./App.css";
 
-type ThemePreference = "system" | "light" | "dark";
-type ThemeMode = Exclude<ThemePreference, "system">;
+type Page = "download" | "plugins" | "dependencies" | "settings";
+
 type Preferences = {
   allowLocalNetwork: boolean;
   keepAwakeWhileRunning: boolean;
@@ -85,7 +88,9 @@ type ConnectionResult =
   | { status: "testing" }
   | { status: "success"; latency: number }
   | { status: "error"; error: unknown };
-const themeKey = "qt-hook-theme";
+const colorSchemeKey = "qt-hook-color-scheme";
+const colorSchemes = ["neutral", "stone", "zinc", "mauve", "olive", "mist", "taupe"] as const;
+type ColorScheme = (typeof colorSchemes)[number];
 const languageKey = "qt-hook-language";
 const preferenceKey = "qt-hook-preferences";
 const defaultPreferences: Preferences = {
@@ -101,18 +106,16 @@ const defaultDesktop: DesktopSettings = {
   proxy: { mode: "auto" },
 };
 
-function isThemePreference(value: string | null): value is ThemePreference {
-  return value === "system" || value === "light" || value === "dark";
+function isColorScheme(value: string | null): value is ColorScheme {
+  return !!value && colorSchemes.includes(value as ColorScheme);
 }
 
-function getInitialTheme(): ThemePreference {
+function getInitialColorScheme(): ColorScheme {
   try {
-    const saved = localStorage.getItem(themeKey);
-    if (isThemePreference(saved)) return saved;
-  } catch {
-    /* Use the system default. */
-  }
-  return "system";
+    const saved = localStorage.getItem(colorSchemeKey);
+    if (isColorScheme(saved)) return saved;
+  } catch { /* Use neutral. */ }
+  return "neutral";
 }
 
 function getInitialLanguage(): LanguageCode {
@@ -163,8 +166,23 @@ function startWindowDrag(event: MouseEvent<HTMLElement>) {
   });
 }
 
-function AppSidebar({ t }: { t: (typeof translations)[LanguageCode] }) {
+function AppSidebar({ language, page, onPageChange }: {
+  language: LanguageCode;
+  page: Page;
+  onPageChange: (page: Page) => void;
+}) {
+  const t = translations[language];
+  const messages = getDownloadMessages(language);
   const { setOpenMobile } = useSidebar();
+  const pages = [
+    { id: "download", label: messages.download, icon: Download },
+    { id: "plugins", label: messages.plugins, icon: Puzzle },
+    { id: "dependencies", label: messages.dependencies, icon: Package },
+  ] as const;
+  function navigate(next: Page) {
+    onPageChange(next);
+    setOpenMobile(false);
+  }
   return (
     <Sidebar>
       <SidebarHeader
@@ -178,13 +196,26 @@ function AppSidebar({ t }: { t: (typeof translations)[LanguageCode] }) {
           </span>
         </div>
       </SidebarHeader>
-      <div className="flex-1" />
+      <nav aria-label={messages.navigation} className="min-h-0 flex-1 overflow-y-auto px-3">
+        <SidebarMenu>
+          {pages.map(({ id, label, icon: Icon }) => (
+            <SidebarMenuItem key={id}>
+              <SidebarMenuButton type="button" className="h-9 gap-3" isActive={page === id}
+                aria-current={page === id ? "page" : undefined} onClick={() => navigate(id)}>
+                <Icon aria-hidden="true" />
+                <span>{label}</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          ))}
+        </SidebarMenu>
+      </nav>
       <SidebarSeparator className="mx-3 data-horizontal:w-auto" />
       <SidebarFooter className="px-3 py-3">
         <nav aria-label={t.preferences}>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton type="button" className="h-9 gap-3" isActive aria-current="page" onClick={() => setOpenMobile(false)}>
+              <SidebarMenuButton type="button" className="h-9 gap-3" isActive={page === "settings"}
+                aria-current={page === "settings" ? "page" : undefined} onClick={() => navigate("settings")}>
                 <Settings aria-hidden="true" />
                 <span>{t.settings}</span>
               </SidebarMenuButton>
@@ -196,44 +227,27 @@ function AppSidebar({ t }: { t: (typeof translations)[LanguageCode] }) {
   );
 }
 
-function ThemeSettings({
-  preference,
-  onChange,
-  t,
-}: {
-  preference: ThemePreference;
-  onChange: (theme: ThemePreference) => void;
-  t: (typeof translations)[LanguageCode];
+function ColorSchemeSettings({ colorScheme, onColorSchemeChange, language }: {
+  colorScheme: ColorScheme;
+  onColorSchemeChange: (scheme: ColorScheme) => void;
+  language: LanguageCode;
 }) {
+  const [label, ...options] = colorSchemeMessages[language];
   return (
-    <div className="flex min-h-15 items-center justify-between gap-4 px-4 py-2">
-      <h3 className="text-sm font-medium">{t.theme}</h3>
-      <ToggleGroup
-        aria-label={t.theme}
-        size="sm"
-        variant="outline"
-        spacing={0}
-        className="w-fit"
-        value={[preference]}
-        deselectable={false}
-        onValueChange={([value]) => {
-          if (value === "system" || value === "light" || value === "dark")
-            onChange(value);
-        }}
-      >
-        <ToggleGroupItem value="system" aria-label={t.system} title={t.system}>
-          <Monitor aria-hidden="true" />
-          <span className="sr-only">{t.system}</span>
-        </ToggleGroupItem>
-        <ToggleGroupItem value="light" aria-label={t.light} title={t.light}>
-          <Sun aria-hidden="true" />
-          <span className="sr-only">{t.light}</span>
-        </ToggleGroupItem>
-        <ToggleGroupItem value="dark" aria-label={t.dark} title={t.dark}>
-          <Moon aria-hidden="true" />
-          <span className="sr-only">{t.dark}</span>
-        </ToggleGroupItem>
-      </ToggleGroup>
+    <div className="flex min-h-15 flex-wrap items-center justify-between gap-3 px-4 py-2">
+      <h3 className="text-sm font-medium">{label}</h3>
+      <Select value={colorScheme} onValueChange={(value) => {
+        if (isColorScheme(value)) onColorSchemeChange(value);
+      }}>
+        <SelectTrigger aria-label={label} className="h-9 w-36 rounded-xl">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {colorSchemes.map((scheme, index) => (
+            <SelectItem key={scheme} value={scheme}>{options[index]}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </div>
   );
 }
@@ -293,14 +307,16 @@ function SettingsSection({
   title,
   children,
 }: {
-  title: string;
+  title?: string;
   children: React.ReactNode;
 }) {
   return (
     <section className="overflow-hidden rounded-2xl border bg-card px-4 pt-3 sm:px-5">
-      <h2 className="flex min-h-10 items-center border-b pb-2 text-sm font-semibold">
-        {title}
-      </h2>
+      {title && (
+        <h2 className="flex min-h-10 items-center border-b pb-2 text-sm font-semibold">
+          {title}
+        </h2>
+      )}
       {children}
     </section>
   );
@@ -432,11 +448,9 @@ function WindowControls({ t }: { t: (typeof translations)[LanguageCode] }) {
 }
 
 function App() {
-  const [themePreference, setThemePreference] =
-    useState<ThemePreference>(getInitialTheme);
-  const [systemDark, setSystemDark] = useState(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches,
-  );
+  const [page, setPage] = useState<Page>("download");
+  const [queue, setQueue] = useState<DownloadTask[]>([]);
+  const [colorScheme, setColorScheme] = useState<ColorScheme>(getInitialColorScheme);
   const [language, setLanguage] = useState<LanguageCode>(getInitialLanguage);
   const [preferences, setPreferences] = useState<Preferences>(
     getInitialPreferences,
@@ -450,26 +464,14 @@ function App() {
   const native = isTauri();
   const t = translations[language];
   const messages = getSettingsMessages(language);
-  const activeTheme: ThemeMode =
-    themePreference === "system"
-      ? systemDark
-        ? "dark"
-        : "light"
-      : themePreference;
-
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const syncTheme = () => setSystemDark(media.matches);
-    media.addEventListener("change", syncTheme);
-    return () => media.removeEventListener("change", syncTheme);
-  }, []);
   useLayoutEffect(() => {
-    document.documentElement.classList.toggle("dark", activeTheme === "dark");
-  }, [activeTheme]);
+    document.documentElement.dataset.colorScheme = colorScheme;
+  }, [colorScheme]);
   useEffect(() => {
     document.documentElement.lang = language;
     document.documentElement.dir = "ltr";
-  }, [language]);
+    if (native) saveTrayLanguage(language);
+  }, [language, native]);
   useEffect(() => {
     try {
       localStorage.setItem(preferenceKey, JSON.stringify(preferences));
@@ -479,14 +481,6 @@ function App() {
   }, [preferences]);
   useEffect(() => {
     if (!native) return;
-    try {
-      const savedLanguage = localStorage.getItem(languageKey);
-      if (languages.some((option) => option.code === savedLanguage)) {
-        saveTrayLanguage(savedLanguage as LanguageCode);
-      }
-    } catch {
-      /* The tray keeps its last saved language when storage is unavailable. */
-    }
     let active = true;
     void invoke<DesktopSnapshot>("desktop_settings")
       .then((snapshot) => {
@@ -503,17 +497,16 @@ function App() {
   function patchPreferences(patch: Partial<Preferences>) {
     setPreferences((current) => ({ ...current, ...patch }));
   }
-  function changeTheme(nextTheme: ThemePreference) {
-    setThemePreference(nextTheme);
+  function changeColorScheme(next: ColorScheme) {
+    setColorScheme(next);
     try {
-      localStorage.setItem(themeKey, nextTheme);
+      localStorage.setItem(colorSchemeKey, next);
     } catch {
       /* Session-only preference. */
     }
   }
   function changeLanguage(nextLanguage: LanguageCode) {
     setLanguage(nextLanguage);
-    if (native) saveTrayLanguage(nextLanguage);
     try {
       localStorage.setItem(languageKey, nextLanguage);
     } catch {
@@ -578,6 +571,7 @@ function App() {
     }
   }
 
+  const pageMessages = getDownloadMessages(language);
   const desktopValues = desktop?.settings ?? defaultDesktop;
   const desktopDisabled = !desktop || saving;
   const trayDisabled = desktopDisabled || !desktop?.trayAvailable;
@@ -600,9 +594,9 @@ function App() {
       style={{ "--sidebar-width": "13rem" } as CSSProperties}
       className="h-full min-h-0"
     >
-      <AppSidebar t={t} />
+      <AppSidebar language={language} page={page} onPageChange={setPage} />
       <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
-        <header
+        {page !== "download" && <header
           className="app-titlebar flex h-12 shrink-0 items-center gap-2 border-b px-3"
           onMouseDown={startWindowDrag}
           onDoubleClick={(event) => {
@@ -617,27 +611,32 @@ function App() {
         >
           <SidebarTrigger aria-label={t.toggleSidebar} />
           <h1 className="titlebar-drag flex-1 truncate text-sm font-medium">
-            {t.settings}
+            {page === "settings" ? t.settings : pageMessages[page]}
           </h1>
           <WindowControls t={t} />
-        </header>
-        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        </header>}
+        {page === "download" && <DownloadPage language={language} active queue={queue} setQueue={setQueue} onStartWindowDrag={startWindowDrag} />}
+        {page === "dependencies" ? <DependenciesPage language={language} /> : page === "plugins" ? (
+          <main className="grid min-h-0 flex-1 place-items-center px-4 text-sm text-muted-foreground">
+            {pageMessages.noPlugins}
+          </main>
+        ) : page === "settings" ? <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-5xl flex-col gap-4 px-3 py-4 sm:px-4 sm:py-5">
             {saveError && (
               <p role="alert" className="text-sm text-destructive">
                 {messages.settingsError}
               </p>
             )}
-            <SettingsSection title={t.appearance}>
+            <SettingsSection>
               <LanguageSettings
                 language={language}
                 onChange={changeLanguage}
                 t={t}
               />
-              <ThemeSettings
-                preference={themePreference}
-                onChange={changeTheme}
-                t={t}
+              <ColorSchemeSettings
+                colorScheme={colorScheme}
+                onColorSchemeChange={changeColorScheme}
+                language={language}
               />
             </SettingsSection>
             <SettingsSection title={t.startupTray}>
@@ -799,7 +798,7 @@ function App() {
               </SettingsSection>
             )}
           </div>
-        </div>
+        </main> : null}
       </SidebarInset>
     </SidebarProvider>
   );

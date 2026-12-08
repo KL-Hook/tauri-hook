@@ -56,17 +56,24 @@ pub(crate) fn save_tray_language(
     language: String,
 ) -> Result<(), String> {
     super::require_main(&window)?;
-    if labels(&language).is_none() {
-        return Err("Unsupported tray language".into());
-    }
+    let labels = labels(&language).ok_or("Unsupported tray language")?;
     let path = path(&app).map_err(|error| error.to_string())?;
-    if fs::read_to_string(&path).is_ok_and(|saved| saved == language) {
-        return Ok(());
+    if !fs::read_to_string(&path).is_ok_and(|saved| saved == language) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let temporary = path.with_extension("tmp");
+        fs::write(&temporary, language).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, path).map_err(|error| error.to_string())?;
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let menu = app.state::<super::TrayMenu>();
+    let items = menu.0.lock().map_err(|error| error.to_string())?.clone();
+    if let Some((toggle, quit)) = items {
+        toggle
+            .set_text(labels.toggle)
+            .map_err(|error| error.to_string())?;
+        quit.set_text(labels.quit)
+            .map_err(|error| error.to_string())?;
     }
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, language).map_err(|error| error.to_string())?;
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
+    Ok(())
 }

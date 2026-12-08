@@ -5,7 +5,7 @@ mod window_size;
 use network::{ConnectionError, ProxySettings};
 use serde::{Deserialize, Serialize};
 use std::{fs, sync::Mutex};
-use tauri::menu::MenuBuilder;
+use tauri::menu::{MenuBuilder, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -42,7 +42,6 @@ impl Default for DesktopSettings {
 }
 
 struct DesktopState {
-    tray_labels: TrayLabels,
     settings: Mutex<DesktopSettings>,
     tray_available: bool,
     graphics_recovery: bool,
@@ -132,7 +131,7 @@ fn commit_desktop_settings(
             if visibility_changed {
                 match &tray {
                     Some(tray) => tray.set_visible(settings.show_tray_icon),
-                    None if settings.show_tray_icon => build_tray(app, true, state.tray_labels),
+                    None if settings.show_tray_icon => build_tray(app, true, tray_language::load(app)),
                     None => Ok(()),
                 }
                 .map_err(|e| e.to_string())?;
@@ -147,6 +146,7 @@ fn commit_desktop_settings(
                         .map_err(|e| e.to_string())?;
                 } else {
                     app.remove_tray_by_id(TRAY_ID);
+                    *app.state::<TrayMenu>().0.lock().map_err(|e| e.to_string())? = None;
                 }
             }
             Ok(())
@@ -237,11 +237,12 @@ fn save_window_size(app: &AppHandle) {
     }
 }
 
+struct TrayMenu(Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>);
+
 fn build_tray(app: &AppHandle, visible: bool, labels: TrayLabels) -> tauri::Result<()> {
-    let menu = MenuBuilder::new(app)
-        .text("toggle", labels.toggle)
-        .text("quit", labels.quit)
-        .build()?;
+    let toggle = MenuItem::with_id(app, "toggle", labels.toggle, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
+    let menu = MenuBuilder::new(app).items(&[&toggle, &quit]).build()?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("QT-Hook")
         .menu(&menu)
@@ -271,6 +272,7 @@ fn build_tray(app: &AppHandle, visible: bool, labels: TrayLabels) -> tauri::Resu
         app.remove_tray_by_id(TRAY_ID);
         return Err(error);
     }
+    *app.state::<TrayMenu>().0.lock().unwrap_or_else(|error| error.into_inner()) = Some((toggle, quit));
     Ok(())
 }
 
@@ -314,6 +316,7 @@ pub fn run() {
                 .unwrap_or_default();
             let disable_hardware_acceleration_at_startup = settings.disable_hardware_acceleration;
             let start_in_tray = settings.show_tray_icon && settings.minimize_to_tray_on_startup;
+            app.manage(TrayMenu(Mutex::new(None)));
             let tray_labels = tray_language::load(app.handle());
             let tray_available =
                 match build_tray(app.handle(), settings.show_tray_icon, tray_labels) {
@@ -326,7 +329,6 @@ pub fn run() {
             let remember_window_size = settings.remember_window_size;
             let window_size = SavedWindowSize::load(app.handle());
             app.manage(DesktopState {
-                tray_labels,
                 settings: Mutex::new(settings),
                 tray_available,
                 graphics_recovery,
