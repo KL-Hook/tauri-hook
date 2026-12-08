@@ -48,6 +48,86 @@ impl ProxySettings {
     }
 }
 
+// Desktop launchers do not necessarily export the proxy environment variables.
+#[cfg(target_os = "linux")]
+fn desktop_proxy() -> Option<String> {
+    use gtk::gio::{self, prelude::*};
+    let schemas = gio::SettingsSchemaSource::default()?;
+    let settings = |id| {
+        Some(gio::Settings::new_full(
+            &schemas.lookup(id, true)?,
+            None::<&gio::SettingsBackend>,
+            None,
+        ))
+    };
+    let root = settings("org.gnome.system.proxy")?;
+    if root.string("mode").as_str() != "manual" {
+        return None;
+    }
+    let http = settings("org.gnome.system.proxy.http")?;
+    let https = settings("org.gnome.system.proxy.https")?;
+    if http.boolean("use-authentication") {
+        return None;
+    }
+    for entry in [https, http] {
+        let host = entry.string("host");
+        let port = entry.int("port");
+        if host.is_empty() || !(1..=65535).contains(&port) {
+            continue;
+        }
+        let mut url = reqwest::Url::parse("http://localhost").ok()?;
+        url.set_host(Some(&host)).ok()?;
+        url.set_port(Some(port as u16)).ok()?;
+        return Some(url.to_string());
+    }
+    None
+}
+
+pub(crate) fn effective_proxy(proxy: ProxySettings) -> ProxySettings {
+    #[cfg(target_os = "linux")]
+    if matches!(proxy, ProxySettings::Auto)
+        && ![
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        && let Some(url) = desktop_proxy()
+    {
+        return ProxySettings::Manual { url };
+    }
+    proxy
+}
+
+pub(crate) fn apply_proxy(
+    builder: reqwest::ClientBuilder,
+    proxy: ProxySettings,
+) -> Result<reqwest::ClientBuilder, ConnectionError> {
+    Ok(match effective_proxy(proxy) {
+        ProxySettings::Auto => builder,
+        ProxySettings::Direct => builder.no_proxy(),
+        ProxySettings::Manual { url } => {
+            builder.proxy(reqwest::Proxy::all(&url).map_err(|_| ConnectionError::InvalidProxy)?)
+        }
+    })
+}
+
+pub(crate) fn apply_download_proxy(command: &mut std::process::Command, proxy: &ProxySettings) {
+    match proxy {
+        ProxySettings::Auto => {}
+        ProxySettings::Direct => {
+            command.args(["--proxy", ""]);
+        }
+        ProxySettings::Manual { url } => {
+            command.args(["--proxy", url]);
+        }
+    }
+}
+
 fn client(
     proxy: ProxySettings,
     allow_local_network: bool,
@@ -58,13 +138,7 @@ fn client(
     if !allow_local_network {
         builder = builder.dns_resolver(std::sync::Arc::new(PublicDns));
     }
-    builder = match proxy {
-        ProxySettings::Auto => builder,
-        ProxySettings::Direct => builder.no_proxy(),
-        ProxySettings::Manual { url } => {
-            builder.proxy(reqwest::Proxy::all(&url).map_err(|_| ConnectionError::InvalidProxy)?)
-        }
-    };
+    let builder = apply_proxy(builder, proxy)?;
     builder.build().map_err(|_| ConnectionError::Client)
 }
 

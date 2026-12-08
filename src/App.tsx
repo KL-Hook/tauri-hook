@@ -18,7 +18,7 @@ import {
   CheckCircle2,
   XCircle,
 } from "lucide-react";
-import { isTauri, invoke } from "@tauri-apps/api/core";
+import { Channel, isTauri, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -54,6 +54,7 @@ import {
   colorSchemeMessages,
   type LanguageCode,
 } from "@/lib/i18n";
+import { effectiveQuality } from "@/lib/download-media";
 import { DownloadPage, type DownloadTask } from "@/DownloadPage";
 import { DependenciesPage } from "@/DependenciesPage";
 import "./App.css";
@@ -450,6 +451,74 @@ function WindowControls({ t }: { t: (typeof translations)[LanguageCode] }) {
 function App() {
   const [page, setPage] = useState<Page>("download");
   const [queue, setQueue] = useState<DownloadTask[]>([]);
+  const [downloading, setDownloading] = useState(false);
+
+  const previewTask = queue.find((task) => !task.previewResolved);
+  const previewId = previewTask?.id;
+  const previewUrl = previewTask?.url;
+  const previewRevision = previewTask?.previewRevision;
+  useEffect(() => {
+    if (!isTauri() || !previewId || !previewUrl) return;
+    let currentRequest = true;
+    type Preview = { title?: string | null; thumbnail?: string | null; duration?: number | null; heights?: number[] };
+    function applyPreview(preview?: Preview) {
+      if (!currentRequest) return;
+      setQueue((current) => current.map((task) => task.id === previewId ? {
+        ...task,
+        title: preview?.title || undefined,
+        thumbnail: preview?.thumbnail || undefined,
+        duration: preview?.duration ?? undefined,
+        heights: preview?.heights,
+        previewResolved: true,
+      } : task));
+    }
+    void invoke<Preview>("get_download_preview", { url: previewUrl }).then(applyPreview, () => applyPreview());
+    return () => { currentRequest = false; };
+  }, [previewId, previewUrl, previewRevision]);
+
+  async function startDownloads() {
+    if (!isTauri() || downloading) return;
+    const requests = queue
+      .filter((task) => !task.status || task.status === "waiting" || task.status === "failed")
+      .map(({ id, url, quality, heights, format }) => ({ id, url, quality: effectiveQuality(quality, heights), format }));
+    if (!requests.length) return;
+
+    type TaskEvent =
+      | { id: string; status: "running"; percent: number }
+      | { id: string; status: "completed"; path: string; height?: number | null }
+      | { id: string; status: "failed"; error: string };
+    const ids = new Set(requests.map(({ id }) => id));
+    const terminal = new Set<string>();
+    function apply(event: TaskEvent) {
+      if (!ids.has(event.id) || terminal.has(event.id)) return;
+      if (event.status !== "running") terminal.add(event.id);
+      setQueue((current) => current.map((task) => task.id === event.id ? {
+        ...task,
+        status: event.status,
+        error: event.status === "failed" ? event.error : undefined,
+        progress: event.status === "running" ? event.percent : undefined,
+        outputPath: event.status === "completed" ? event.path : undefined,
+        outputHeight: event.status === "completed" ? event.height ?? undefined : undefined,
+        submitted: event.status === "running",
+      } : task));
+    }
+
+    setDownloading(true);
+    setQueue((current) => current.map((task) => ids.has(task.id) ? { ...task, submitted: true } : task));
+    const events = new Channel<TaskEvent>(apply);
+    try {
+      const results = await invoke<TaskEvent[]>("run_download_queue", { requests, events });
+      results.forEach(apply);
+    } catch (error) {
+      if (error !== "download_busy") {
+        for (const { id } of requests) apply({ id, status: "failed", error: typeof error === "string" ? error : "download_failed" });
+      }
+    } finally {
+      events.onmessage = () => {};
+      setDownloading(false);
+      setQueue((current) => current.map((task) => ids.has(task.id) && task.submitted ? { ...task, submitted: false } : task));
+    }
+  }
   const [colorScheme, setColorScheme] = useState<ColorScheme>(getInitialColorScheme);
   const [language, setLanguage] = useState<LanguageCode>(getInitialLanguage);
   const [preferences, setPreferences] = useState<Preferences>(
@@ -615,8 +684,9 @@ function App() {
           </h1>
           <WindowControls t={t} />
         </header>}
-        {page === "download" && <DownloadPage language={language} active queue={queue} setQueue={setQueue} onStartWindowDrag={startWindowDrag} />}
-        {page === "dependencies" ? <DependenciesPage language={language} /> : page === "plugins" ? (
+        <DownloadPage language={language} active={page === "download"} queue={queue} setQueue={setQueue} downloading={downloading} onStartDownloads={startDownloads} onStartWindowDrag={startWindowDrag} />
+        <DependenciesPage language={language} active={page === "dependencies"} />
+        {page === "plugins" ? (
           <main className="grid min-h-0 flex-1 place-items-center px-4 text-sm text-muted-foreground">
             {pageMessages.noPlugins}
           </main>
@@ -761,12 +831,12 @@ function App() {
                       : messages.connectionError(connection.error, t.connectionFailed)}
                 </p>
               )}
-              <details className="border-t">
-                <summary className="cursor-pointer px-4 py-3 text-sm">{messages.testOptions}</summary>
+            </SettingsSection>
+            <SettingsSection title={messages.testOptions}>
                 <SettingRow
                   label={t.allowLocalNetwork}
                   checked={preferences.allowLocalNetwork}
-                  disabled={testing}
+                  disabled={desktopDisabled || testing}
                   onCheckedChange={(value) => {
                     patchPreferences({ allowLocalNetwork: value });
                     setConnection({ status: "idle" });
@@ -776,13 +846,12 @@ function App() {
                 <SettingRow
                   label={messages.keepAwakeDuringTest}
                   checked={preferences.keepAwakeWhileRunning}
-                  disabled={testing}
+                  disabled={desktopDisabled || testing}
                   onCheckedChange={(value) => {
                     patchPreferences({ keepAwakeWhileRunning: value });
                     setConnection({ status: "idle" });
                   }}
                 />
-              </details>
             </SettingsSection>
             {desktop?.hardwareAccelerationSupported && (
               <SettingsSection title={t.performance}>

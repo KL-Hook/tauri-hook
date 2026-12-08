@@ -1,3 +1,8 @@
+mod dependencies;
+mod download;
+mod download_auth;
+mod download_desktop;
+mod ffmpeg;
 mod network;
 mod tray_language;
 mod window_size;
@@ -131,7 +136,9 @@ fn commit_desktop_settings(
             if visibility_changed {
                 match &tray {
                     Some(tray) => tray.set_visible(settings.show_tray_icon),
-                    None if settings.show_tray_icon => build_tray(app, true, tray_language::load(app)),
+                    None if settings.show_tray_icon => {
+                        build_tray(app, true, tray_language::load(app))
+                    }
                     None => Ok(()),
                 }
                 .map_err(|e| e.to_string())?;
@@ -146,7 +153,10 @@ fn commit_desktop_settings(
                         .map_err(|e| e.to_string())?;
                 } else {
                     app.remove_tray_by_id(TRAY_ID);
-                    *app.state::<TrayMenu>().0.lock().map_err(|e| e.to_string())? = None;
+                    *app.state::<TrayMenu>()
+                        .0
+                        .lock()
+                        .map_err(|e| e.to_string())? = None;
                 }
             }
             Ok(())
@@ -272,7 +282,10 @@ fn build_tray(app: &AppHandle, visible: bool, labels: TrayLabels) -> tauri::Resu
         app.remove_tray_by_id(TRAY_ID);
         return Err(error);
     }
-    *app.state::<TrayMenu>().0.lock().unwrap_or_else(|error| error.into_inner()) = Some((toggle, quit));
+    *app.state::<TrayMenu>()
+        .0
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some((toggle, quit));
     Ok(())
 }
 
@@ -303,6 +316,9 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     configure_linux_graphics(context.config(), graphics_recovery);
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .app_name("QT-Hook")
@@ -416,6 +432,21 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            download::get_download_preview,
+            download_auth::get_download_auth_settings,
+            download_auth::detect_download_browsers,
+            download_auth::pick_download_cookie_file,
+            download_auth::save_download_auth_settings,
+            download_desktop::paste_download_link,
+            download_desktop::get_youtube_cover,
+            download_desktop::open_download_folder,
+            download::run_download_queue,
+            dependencies::get_ytdlp_status,
+            dependencies::get_dependency_source,
+            dependencies::set_dependency_source,
+            dependencies::install_ytdlp_stable,
+            ffmpeg::install_ffmpeg,
+            dependencies::set_ytdlp_channel,
             desktop_settings,
             save_desktop_settings,
             set_launch_at_startup,

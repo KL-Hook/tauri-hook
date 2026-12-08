@@ -1,9 +1,11 @@
 import { useEffect, useState, type FormEvent, type MouseEvent } from "react";
 import {
-  Clock3, Copy, FileVideo, Globe2, Music2, Play, Trash2, Maximize2, Minus, X, ClipboardPaste, ListPlus,
+  Clock3, FolderOpen, Settings2, FileVideo, Globe2, Music2, Play, Trash2, Maximize2, Minus, X, ClipboardPaste, ListPlus,
 } from "lucide-react";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { DownloadSettings } from "@/DownloadSettings";
+import { effectiveQuality, youtubeCovers, youtubeVideoId } from "@/lib/download-media";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SidebarTrigger } from "@/components/ui/sidebar";
@@ -46,9 +48,101 @@ export type DownloadTask = {
   host: string;
   quality?: string;
   format: string;
+  status?: Exclude<(typeof filters)[number], "all">;
+  error?: string;
+  progress?: number;
+  outputPath?: string;
+  title?: string;
+  thumbnail?: string;
+  duration?: number;
+  previewResolved?: boolean;
+  previewRevision?: number;
+  heights?: number[];
+  outputHeight?: number;
+  submitted?: boolean;
 };
+
+function parseDownloadUrl(value: string): URL {
+  const url = new URL(value.trim());
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new Error();
+  if (["www.bilibili.com", "bilibili.com", "m.bilibili.com"].includes(url.hostname)
+    && /^\/video\/(?:BV[\da-z]+|av\d+)\/?$/i.test(url.pathname)) {
+    for (const key of ["spm_id_from", "trackid", "vd_source"]) url.searchParams.delete(key);
+  }
+  return url;
+}
+
+function TaskThumbnail({ task }: { task: DownloadTask }) {
+  const [loadedCover, setLoadedCover] = useState<string>();
+  const [failedCovers, setFailedCovers] = useState<string[]>([]);
+  const [nativeCover, setNativeCover] = useState<string>();
+  const [requestNativeCover, setRequestNativeCover] = useState(false);
+  const videoId = youtubeVideoId(task.url);
+
+  useEffect(() => {
+    if (videoId && !loadedCover && (!task.thumbnail || failedCovers.includes(task.thumbnail))) {
+      setRequestNativeCover(true);
+    }
+  }, [videoId, loadedCover, task.thumbnail, failedCovers]);
+
+  useEffect(() => {
+    if (!videoId || !isTauri() || !requestNativeCover) return;
+    let disposed = false;
+    let objectUrl: string | undefined;
+    void invoke<ArrayBuffer>("get_youtube_cover", { videoId }).then((bytes) => {
+      if (disposed) return;
+      objectUrl = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+      setNativeCover(objectUrl);
+    }, () => {});
+    return () => {
+      disposed = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [videoId, requestNativeCover]);
+
+  // Keep a successfully displayed image when metadata or task state changes.
+  const cover = [loadedCover, task.thumbnail, nativeCover, ...youtubeCovers(task.url)]
+    .find((candidate) => candidate && !failedCovers.includes(candidate));
+  let duration: string | undefined;
+  if (task.duration && Number.isFinite(task.duration) && task.duration > 0) {
+    const seconds = Math.floor(task.duration);
+    const minutes = Math.floor(seconds / 60);
+    duration = `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
+  }
+  return (
+    <div className="relative grid h-16 w-24 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted text-muted-foreground">
+      {cover ? (
+        <img src={cover} alt="" className="size-full object-cover" loading="lazy"
+          referrerPolicy="no-referrer"
+          onLoad={() => setLoadedCover(cover)}
+          onError={() => setFailedCovers((current) => current.includes(cover) ? current : [...current, cover])} />
+      ) : task.quality ? <FileVideo aria-hidden="true" className="size-6" /> : <Music2 aria-hidden="true" className="size-6" />}
+      {duration && <span className="absolute right-1 bottom-1 rounded bg-black/75 px-1 text-xs text-white tabular-nums">{duration}</span>}
+    </div>
+  );
+}
 const filters = ["all", "waiting", "running", "completed", "failed"] as const;
-type QualityKey = "best" | "4320p" | "2160p" | "1440p" | "1080p" | "720p" | "480p" | "360p";
+const qualityOptions = ["best", "4320p", "2160p", "1440p", "1080p", "720p", "480p", "360p"] as const;
+type QualityKey = (typeof qualityOptions)[number];
+const MAX_QUEUE_TASKS = 1000;
+const queueBadgeClass = "rounded bg-muted px-1.5 py-0.5";
+const statusColors = {
+  waiting: "bg-amber-100/10 text-amber-100 dark:text-amber-200",
+  running: "bg-yellow-400/15 text-yellow-300",
+  completed: "bg-emerald-400/15 text-emerald-300",
+  failed: "bg-destructive/15 text-red-300",
+};
+
+function siteBadge(host: string) {
+  const domain = host.replace(/^www\./, "");
+  if (domain === "bilibili.com" || domain.endsWith(".bilibili.com") || domain === "b23.tv") {
+    return { label: "bilibili.com", color: "bg-pink-400/15 text-pink-300" };
+  }
+  if (domain === "youtube.com" || domain.endsWith(".youtube.com") || domain === "youtu.be" || domain === "youtube-nocookie.com") {
+    return { label: "youtube.com", color: "bg-red-400/15 text-red-300" };
+  }
+  return { label: domain, color: "bg-muted" };
+}
 
 function OptionSelect({ label, value, options, labels, onChange }: {
   label: string;
@@ -69,11 +163,13 @@ function OptionSelect({ label, value, options, labels, onChange }: {
   );
 }
 
-export function DownloadPage({ language, active, queue, setQueue, onStartWindowDrag }: {
+export function DownloadPage({ language, active, queue, setQueue, downloading, onStartDownloads, onStartWindowDrag }: {
   language: LanguageCode;
   active: boolean;
   queue: DownloadTask[];
   setQueue: React.Dispatch<React.SetStateAction<DownloadTask[]>>;
+  downloading: boolean;
+  onStartDownloads: () => Promise<void>;
   onStartWindowDrag: (event: MouseEvent<HTMLElement>) => void;
 }) {
   const t = getDownloadMessages(language);
@@ -83,26 +179,51 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
   const [videoFormat, setVideoFormat] = useState("MP4");
   const [audioFormat, setAudioFormat] = useState("MP3");
   const [filter, setFilter] = useState<(typeof filters)[number]>("all");
-  const [error, setError] = useState<"invalidLink" | "duplicateLink" | "clipboardUnavailable" | null>(null);
-  const [copied, setCopied] = useState<string>();
+  const [error, setError] = useState<"invalidLink" | "duplicateLink" | "clipboardUnavailable" | "queueFull" | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [folderError, setFolderError] = useState<string>();
+  const labels = language === "zh-Hans"
+    ? { settings: "下载设置", folder: "打开所在文件夹", folderError: "无法打开所在文件夹", remove: "删除任务" }
+    : language === "zh-Hant"
+      ? { settings: "下載設定", folder: "開啟所在資料夾", folderError: "無法開啟所在資料夾", remove: "刪除工作" }
+      : { settings: "Download settings", folder: "Open containing folder", folderError: "Could not open the containing folder", remove: "Remove task" };
+  const queueFull = language === "zh-Hans" ? "队列最多可添加 1000 项。" : language === "zh-Hant" ? "佇列最多可新增 1000 項。" : "The queue can hold up to 1000 tasks.";
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchInput, setBatchInput] = useState("");
   const [batchError, setBatchError] = useState<string>();
-  const visibleTasks = filter === "all" || filter === "waiting" ? queue : [];
+  const activeFilter = filter !== "all" && queue.some((task) => (task.status ?? "waiting") === filter) ? filter : "all";
+  const visibleTasks = activeFilter === "all" ? queue : queue.filter((task) => (task.status ?? "waiting") === activeFilter);
+  const runnable = queue.filter((task) => (task.status ?? "waiting") === "waiting" || task.status === "failed").length;
+  const errors = language === "zh-Hans" ? {
+    yt_dlp_unavailable: "请在依赖页选择可用的 yt-dlp。", ffmpeg_required: "此任务需要 FFmpeg。请在依赖页安装后重试。",
+    ffmpeg_or_format_unavailable: "找不到符合设置的单文件。安装 FFmpeg 后可合并音视频，也可调整格式或分辨率。",
+    format_unavailable: "没有符合所选格式或分辨率的资源。", output_unavailable: "无法访问下载目录。", download_failed: "下载未完成，请检查链接、网络或所选格式。",
+  } : language === "zh-Hant" ? {
+    yt_dlp_unavailable: "請在依賴頁選擇可用的 yt-dlp。", ffmpeg_required: "此工作需要 FFmpeg。請在依賴頁安裝後重試。",
+    ffmpeg_or_format_unavailable: "找不到符合設定的單一檔案。安裝 FFmpeg 後可合併影音，也可調整格式或解析度。",
+    format_unavailable: "沒有符合所選格式或解析度的資源。", output_unavailable: "無法存取下載目錄。", download_failed: "下載未完成，請檢查連結、網路或所選格式。",
+  } : {
+    yt_dlp_unavailable: "Select an available yt-dlp version in Dependencies.", ffmpeg_required: "This task needs FFmpeg. Install it in Dependencies and retry.",
+    ffmpeg_or_format_unavailable: "No single file matches these settings. Install FFmpeg to merge video and audio, or change the format or resolution.",
+    format_unavailable: "No media matches the selected format or resolution.", output_unavailable: "The Downloads folder is unavailable.", download_failed: "Download failed. Check the link, connection, or selected format.",
+  };
   const format = mode === "video" ? videoFormat : audioFormat;
 
   function addLink(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     let url: URL;
     try {
-      url = new URL(link.trim());
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error();
+      url = parseDownloadUrl(link);
     } catch {
       setError("invalidLink");
       return;
     }
     if (queue.some((task) => task.url === url.href)) {
       setError("duplicateLink");
+      return;
+    }
+    if (queue.length >= MAX_QUEUE_TASKS) {
+      setError("queueFull");
       return;
     }
     const nextTask: DownloadTask = {
@@ -117,16 +238,25 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
     setFilter("all");
   }
 
-  function pasteLink() {
-    void navigator.clipboard.readText().then((value) => {
-      if (!value.trim()) return;
-      setLink(value.trim());
-      setError(null);
-    }).catch(() => setError("clipboardUnavailable"));
+  async function pasteLink() {
+    try {
+      const value = isTauri() ? await invoke<string>("paste_download_link") : await navigator.clipboard.readText();
+      if (value.trim()) {
+        setLink(value.trim());
+        setError(null);
+      }
+    } catch {
+      setError("clipboardUnavailable");
+    }
+  }
+
+  function openFolder(task: DownloadTask) {
+    setFolderError(undefined);
+    void invoke("open_download_folder", { path: task.outputPath }).catch(() => setFolderError(task.id));
   }
 
   function addBatch() {
-    const urls = [...new Set(batchInput.split(/[\s,;]+/).map((value) => value.trim()).filter(Boolean))];
+    const urls = [...new Set(batchInput.split(/\s+/).map((value) => value.trim()).filter(Boolean))];
     if (urls.length === 0) {
       setBatchError(t.batchEmpty);
       return;
@@ -136,8 +266,8 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
     let invalid = false;
     for (const raw of urls) {
       try {
-        const url = new URL(raw);
-        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || existing.has(url.href)) {
+        const url = parseDownloadUrl(raw);
+        if (existing.has(url.href)) {
           invalid = true;
           continue;
         }
@@ -152,6 +282,10 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
       } catch {
         invalid = true;
       }
+    }
+    if (queue.length + tasks.length > MAX_QUEUE_TASKS) {
+      setBatchError(queueFull);
+      return;
     }
     if (tasks.length > 0) {
       setQueue((current) => [...current, ...tasks]);
@@ -189,7 +323,7 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
                   className="h-11 rounded-xl border-border bg-card pl-10 pr-12" />
                 <Button type="button" variant="ghost" size="icon-sm" aria-label={t.paste} title={t.paste}
                   className="absolute top-1/2 right-1.5 size-8 -translate-y-1/2 rounded-lg text-muted-foreground"
-                  disabled={!navigator.clipboard?.readText}
+                  disabled={!isTauri() && !navigator.clipboard?.readText}
                   onClick={pasteLink}>
                   <ClipboardPaste aria-hidden="true" />
                 </Button>
@@ -202,7 +336,14 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
               onClick={() => { setBatchError(undefined); setBatchOpen(true); }}>
               <ListPlus aria-hidden="true" />{t.batch}
             </Button>
+            <Button type="button" variant="outline" className="size-11 shrink-0 rounded-xl"
+              aria-label={labels.settings} title={labels.settings} onClick={() => setSettingsOpen(true)}>
+              <Settings2 aria-hidden="true" />
+            </Button>
           </div>
+          <DownloadSettings language={language} open={settingsOpen} onOpenChange={setSettingsOpen}
+            onSaved={() => setQueue((tasks) => tasks.map((task) => (task.status ?? "waiting") === "waiting" && !task.submitted
+              ? { ...task, previewResolved: false, previewRevision: (task.previewRevision ?? 0) + 1, heights: undefined } : task))} />
           <Sheet open={batchOpen} onOpenChange={(open) => { setBatchOpen(open); if (!open) setBatchError(undefined); }}>
             <SheetContent side="center" className="max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-xl overflow-hidden rounded-2xl border">
               <SheetHeader className="shrink-0 px-4 py-3 pr-14 text-left">
@@ -221,7 +362,7 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
               </SheetFooter>
             </SheetContent>
           </Sheet>
-          {error && <p id="download-link-error" role="alert" className="mt-2 text-sm text-destructive">{error === "clipboardUnavailable" ? t.clipboardUnavailable : t[error]}</p>}
+          {error && <p id="download-link-error" role="alert" className="mt-2 text-sm text-destructive">{error === "queueFull" ? queueFull : t[error]}</p>}
           <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2">
             <div className="flex max-w-full flex-wrap items-center gap-2">
               <ToggleGroup aria-label={t.mediaType} value={[mode]} deselectable={false}
@@ -233,7 +374,7 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
               {mode === "video" && <OptionSelect
                 label={t.quality}
                 value={quality}
-                options={["best", "4320p", "2160p", "1440p", "1080p", "720p", "480p", "360p"]}
+                options={[...qualityOptions]}
                 labels={t.qualityOptions}
                 onChange={(value) => setQuality(value as QualityKey)}
               />}
@@ -242,10 +383,10 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
             </div>
             <div aria-label={t.filter} className="flex w-max max-w-full flex-wrap items-center gap-1 rounded-xl bg-muted p-1" role="group">
               {filters.map((status) => {
-                const count = status === "all" || status === "waiting" ? queue.length : 0;
+                const count = status === "all" ? queue.length : queue.filter((task) => (task.status ?? "waiting") === status).length;
                 const disabled = status !== "all" && count === 0;
                 return (
-                  <Button key={status} variant="ghost" size="sm" aria-pressed={filter === status}
+                  <Button key={status} variant="ghost" size="sm" aria-pressed={activeFilter === status}
                     disabled={disabled}
                     onClick={() => setFilter(status)}
                     className="rounded-lg px-2 text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground">
@@ -258,43 +399,64 @@ export function DownloadPage({ language, active, queue, setQueue, onStartWindowD
           </div>
 
           <div className="mt-4 border-t pt-4">
-            {visibleTasks.length === 0 ? (
+            {visibleTasks.length === 0 && (
               <p className="grid min-h-36 place-items-center text-sm text-muted-foreground">{t.empty}</p>
-            ) : (
-              <ul className="space-y-2">
-                {visibleTasks.map((task) => (
-                  <li key={task.id} className="flex min-w-0 items-center gap-3 rounded-xl border bg-card p-2.5">
-                    <div className="grid h-16 w-24 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                      {task.quality ? <FileVideo aria-hidden="true" className="size-6" /> : <Music2 aria-hidden="true" className="size-6" />}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium" title={task.url}>{task.url}</p>
-                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                        {[task.host, t.waiting, task.quality === "best" ? t.qualityOptions.best : task.quality, task.format].filter(Boolean).map((tag, index) => (
-                          <span key={index} className="rounded bg-muted px-1.5 py-0.5">{tag}</span>
-                        ))}
-                      </div>
-                    </div>
-                    {navigator.clipboard && <Button variant="ghost" size="icon-sm" title={copied === task.url ? t.copied : t.copyLink}
-                      aria-label={copied === task.url ? t.copied : t.copyLink}
-                      onClick={() => { void navigator.clipboard.writeText(task.url).then(() => setCopied(task.url)).catch(() => setCopied(undefined)); }}>
-                      <Copy aria-hidden="true" />
-                    </Button>}
-                  </li>
-                ))}
-              </ul>
             )}
+            <ul className={visibleTasks.length ? "grid gap-2" : "hidden"}>
+              {queue.map((task) => {
+                const status = task.status ?? "waiting";
+                const host = siteBadge(task.host);
+                const resolution = task.outputHeight ? `${task.outputHeight}p` : effectiveQuality(task.quality, task.heights);
+                return (
+                  <li key={task.id} hidden={activeFilter !== "all" && activeFilter !== status}
+                    className={`${activeFilter === "all" || activeFilter === status ? "flex" : "hidden"} min-w-0 items-center gap-3 rounded-xl border bg-card p-2.5`}>
+                    <TaskThumbnail task={task} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium" title={task.title ?? task.url}>{task.title ?? task.url}</p>
+                      {task.outputPath && <p className="mt-1 truncate text-xs text-muted-foreground" title={task.outputPath}>{task.outputPath.split(/[\\/\\\\]/).pop()}</p>}
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                        <span className={`rounded px-1.5 py-0.5 ${host.color}`}>{host.label}</span>
+                        <span className={`rounded px-1.5 py-0.5 tabular-nums ${statusColors[status]}`}>
+                          {t[status]}{status === "running" ? ` ${task.progress ?? 0}%` : ""}
+                        </span>
+                        {resolution && <span className={queueBadgeClass}>{resolution === "best" ? t.qualityOptions.best : resolution}</span>}
+                        <span className={queueBadgeClass}>{task.format}</span>
+                      </div>
+                      {folderError === task.id && <p role="alert" className="mt-2 text-xs text-destructive">{labels.folderError}</p>}
+                      {task.status === "failed" && <p className="mt-2 text-xs text-destructive">
+                        {task.error && Object.prototype.hasOwnProperty.call(errors, task.error) ? errors[task.error as keyof typeof errors] : errors.download_failed}
+                      </p>}
+                    </div>
+                    {status === "completed" && task.outputPath && isTauri() && (
+                      <Button type="button" variant="ghost" size="icon-sm" title={labels.folder} aria-label={labels.folder}
+                        onClick={() => openFolder(task)}>
+                        <FolderOpen aria-hidden="true" />
+                      </Button>
+                    )}
+                    {status === "waiting" && (
+                      <Button type="button" variant="ghost" size="icon-sm" title={labels.remove} aria-label={labels.remove}
+                        disabled={task.submitted}
+                        onClick={() => setQueue((current) => current.filter((item) =>
+                          item.id !== task.id || item.submitted || (item.status ?? "waiting") !== "waiting"))}>
+                        <Trash2 aria-hidden="true" />
+                      </Button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
           </div>
         </div>
       </div>
       <footer className="shrink-0 border-t bg-background">
         <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-2 px-4 py-3 sm:px-6">
-          <Button disabled title={t.unavailable} className="h-11 flex-1 basis-36 rounded-xl bg-blue-700 text-white dark:bg-blue-600 disabled:opacity-60">
-            <Play aria-hidden="true" />{t.start}<span className="ml-1 rounded-full bg-white/20 px-2 text-xs tabular-nums">{queue.length}</span>
+          <Button disabled={!isTauri() || downloading || !runnable} title={!isTauri() ? t.unavailable : undefined}
+            onClick={() => { setFilter("all"); void onStartDownloads(); }} className="h-11 flex-1 basis-36 rounded-xl bg-blue-700 text-white dark:bg-blue-600 disabled:opacity-60">
+            <Play aria-hidden="true" />{downloading ? t.running : t.start}<span className="ml-1 rounded-full bg-white/20 px-2 text-xs tabular-nums">{runnable}</span>
           </Button>
           <Button variant="outline" className="h-11 rounded-xl" disabled title={t.unavailable}><Clock3 aria-hidden="true" />{t.schedule}</Button>
-          <Button variant="outline" className="size-11 rounded-xl" aria-label={t.clear} title={t.clear} disabled={!queue.length}
-            onClick={() => { setQueue([]); setCopied(undefined); }}><Trash2 aria-hidden="true" /></Button>
+          <Button variant="outline" className="size-11 rounded-xl" aria-label={t.clear} title={t.clear} disabled={!queue.length || downloading}
+            onClick={() => { setQueue([]); setFolderError(undefined); }}><Trash2 aria-hidden="true" /></Button>
         </div>
       </footer>
     </main>

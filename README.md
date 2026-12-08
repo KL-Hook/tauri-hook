@@ -83,7 +83,7 @@ Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 已配置为 `bun run dev` /
 | 显示托盘图标 | 通过 Rust 保存并创建/隐藏 TrayIcon | 依赖当前 OS 桌面及系统托盘服务；启动失败时选项会禁用 |
 | 启动时最小化到托盘 | 已保存；下次创建窗口时如托盘已启用，则先将窗口隐藏 | 重新启动应用后生效 |
 | 关闭时最小化到托盘 | 关闭请求时隐藏窗口、阻止进程退出 | 需要托盘存在且启用了托盘图标 |
-| 代理模式 | 自动、关闭或手动 HTTP/HTTPS 代理 | 仅作用于应用的 Rust 请求。Linux 自动模式读取进程的代理环境变量。手动地址仅接受无凭据的代理端点 |
+| 代理模式 | 自动、关闭或手动 HTTP/HTTPS 代理 | 作用于连接测试、依赖下载与 yt-dlp。Linux 自动模式优先读取进程代理环境变量，未设置时读取 GNOME 兼容桌面的手动 HTTP/HTTPS 代理。手动地址仅接受无凭据的代理端点。WebView 中的图片加载由 WebView 自行处理 |
 | 测试连接 | 使用已保存的代理向 `https://example.com/` 发送 HEAD 请求，区分超时、建立连接失败与 HTTP 状态错误 | 仅桌面 Tauri 内执行，8 秒超时 |
 | 允许访问本地网络地址 | 关闭时 DNS 解析结果会过滤非公网 IP | 只保护 Rust 连接测试的域名解析；不授予通用网络访问或防火墙能力 |
 | 禁用硬件加速 | Linux 在启动 WebKit 前选用兼容渲染路径，再应用 `HardwareAccelerationPolicy::Never` | 重启应用后生效。仅 Linux 显示该设置 |
@@ -172,4 +172,14 @@ Linux 出现白屏或绘制异常时，可从终端运行 `tauri-hook --disable-
 
 ## 下载界面原型
 
-侧边栏包含「下载」「插件」「依赖」和底部「设置」。下载页参考设计稿：顶部链接输入（内嵌剪贴板粘贴）、文字添加和批量链接弹窗、媒体类型/清晰度/格式选项、队列状态筛选及底部固定操作栏；仅在内存中维护尚未执行的链接草稿。真实下载引擎、插件仓库、依赖管理、定时任务和预览图尚未接入；未实现的操作保持禁用，不会发起网络下载。
+桌面端在单条或批量入队后，使用所选 yt-dlp 查询标题、封面地址和时长。队列通过 WebView 加载封面，B 站封面地址会转为 HTTPS，加载失败时显示媒体图标。下载时 Rust 串行运行队列，通过 Tauri IPC 回传进度和输出路径。文件保存在系统下载目录下的 `QT-Hook` 文件夹。音视频合并、音频提取和 MKV 输出需要 FFmpeg。在「依赖 → FFmpeg」可下载、更新应用管理版，或选择系统版。应用管理版会校验发行资产的 SHA-256；GitHub API 不可用时会改用发行页提供的校验文件，并在 `ffmpeg` 与 `ffprobe` 都可运行后启用新版本；尚未安装时会探测 PATH 和常见安装路径。 [Youwee 下载实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/download.rs) · [Youwee 元数据实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/video.rs)
+
+在本地开发并验证内置 yt-dlp 时，运行 `bun run dev:bundled`。
+
+### 打包 yt-dlp 内置版
+
+在 Linux x64 上运行 `bun run build:bundled --debug --bundles deb` 可生成验证用安装包。正式构建可省略 `--debug`。脚本按本机 Rust 目标架构准备固定版本的官方 yt-dlp，并用锁定的 SHA-256 校验文件。普通前端构建和开发模式仍可在没有内置文件时运行。
+
+交叉构建时先运行 `bun run scripts/prepare-ytdlp.ts <目标三元组>`，再运行 `bun run tauri build --config src-tauri/tauri.sidecar.conf.json --target <目标三元组>`。安装包中的程序名为 `qt-hook-yt-dlp`，Windows 上带 `.exe` 后缀。依赖页通过读取这个程序的版本号显示内置版状态。
+
+在「依赖 → yt-dlp」中可下载并切换至官方稳定版，安装后可更新或切回内置版。稳定版保存在应用本地数据目录，不需要管理员权限。
