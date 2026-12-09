@@ -187,6 +187,21 @@ Linux 出现白屏或绘制异常时，可从终端运行 `tauri-hook --disable-
 
 「依赖 → yt-dlp」根据实际检测结果显示来源。Lite 和仅内置 FFmpeg 的安装包显示「稳定版」和「系统版」。随包附带 yt-dlp 时会显示「内置版」，检测到文件但无法运行时显示「不可用」。稳定版保存在应用本地数据目录，可在依赖页下载和更新，无需管理员权限。
 
+### GitHub Actions 自动发布
+
+仓库的 `.github/workflows/release.yml` 使用 Ubuntu 24.04 的 amd64 和 arm64 原生 runner 并行构建 Lite `.deb`，安装系统依赖、恢复 Cargo 缓存、运行测试并检查包的版本、架构和内容。两种架构均成功后，自动创建包含安装包和 `SHA256SUMS` 的 GitHub Release 草稿。带 `-beta` 等预发行后缀的标签会标记为 Pre-release。
+
+首次使用时，将工作流提交并推送到 GitHub。可以在 Actions → Linux Lite release → Run workflow 手动测试；手动运行只生成可下载的 Artifacts，不创建 Release。正式发布时，先更新 `src-tauri/tauri.conf.json` 的 `version` 并提交，确保标签与版本一致。例如：
+
+```bash
+# 确认工作流及版本修改已提交，并推送当前分支
+git push origin main
+git tag v0.1.0-beta.1
+git push origin v0.1.0-beta.1
+```
+
+在 GitHub Releases 中检查草稿，确认两个架构的安装包后点击 Publish release。用户可以下载对应架构的 `.deb` 和 `SHA256SUMS`，使用 `sha256sum --ignore-missing -c SHA256SUMS` 校验文件。工作流使用 GitHub 内置 `GITHUB_TOKEN`，无需自建访问令牌；仓库需启用 Actions，并允许发布任务的 `contents: write` 权限。当前自动发布仅包含 Lite；Full 内置 GPL FFmpeg 的分发合规确认后再纳入发布流程。
+
 ### 本地开发与交叉构建
 
 `bun run tauri dev` 启动普通开发环境。`bun run dev:bundled` 用于验证内置 yt-dlp。脚本会准备固定版本的官方 yt-dlp，并校验锁定的 SHA-256。
