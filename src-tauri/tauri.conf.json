@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "tauri-hook",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "identifier": "top.hook",
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "bun run build",
+    "beforeBuildCommand": "bun run scripts/build-tauri-frontend.ts",
     "frontendDist": "../dist"
   },
   "app": {

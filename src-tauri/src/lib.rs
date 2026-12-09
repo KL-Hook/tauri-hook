@@ -448,6 +448,7 @@ pub fn run() {
             download_desktop::get_youtube_cover,
             download_desktop::open_download_folder,
             download::run_download_queue,
+            download::cancel_download,
             dependencies::get_ytdlp_status,
             dependencies::check_ytdlp_stable_update,
             dependencies::get_dependency_source,
@@ -464,6 +465,9 @@ pub fn run() {
         .build(context);
     match result {
         Ok(app) => app.run(|app, event| {
+            if let RunEvent::Exit = event {
+                download::shutdown_downloads();
+            }
             if let RunEvent::Exit = event
                 && let Some(state) = app.try_state::<DesktopState>()
                 && state

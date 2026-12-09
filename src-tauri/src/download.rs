@@ -6,8 +6,8 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    process::{Child, ChildStdout, Command, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewWindow, ipc::Channel};
@@ -16,21 +16,145 @@ const PROGRESS_PREFIX: &str = "QT_PROGRESS:";
 const HEIGHT_PREFIX: &str = "QT_HEIGHT:";
 const FILE_PREFIX: &str = "QT_FILE:";
 const MAX_TASKS: usize = 1_000;
-static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
+    exiting: false,
+    batch: None,
+});
 
-struct RunGuard;
+struct Downloads {
+    exiting: bool,
+    batch: Option<Arc<Mutex<TaskControl>>>,
+}
+
+#[derive(Default)]
+struct TaskControl {
+    exiting: bool,
+    pending: HashSet<String>,
+    cancelled: HashSet<String>,
+    child: Option<(String, Child)>,
+}
+
+impl TaskControl {
+    fn is_cancelled(&self, id: &str) -> bool {
+        self.exiting || self.cancelled.contains(id)
+    }
+
+    fn cancel(&mut self, id: &str) -> bool {
+        if !self.pending.contains(id) {
+            return false;
+        }
+        self.cancelled.insert(id.to_owned());
+        if self.child.as_ref().is_some_and(|(active, _)| active == id) {
+            self.stop();
+        }
+        true
+    }
+
+    fn spawn(
+        &mut self,
+        id: &str,
+        mut command: Command,
+    ) -> Result<Option<ChildStdout>, &'static str> {
+        if self.is_cancelled(id) {
+            return Err("download_cancelled");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(|_| "yt_dlp_unavailable")?;
+        let stdout = child.stdout.take();
+        self.child = Some((id.to_owned(), child));
+        Ok(stdout)
+    }
+
+    fn stop(&mut self) {
+        if let Some((_, mut child)) = self.child.take() {
+            terminate_child(&mut child);
+        }
+    }
+}
+
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: spawn places the owned, unreaped child in its own process group.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let _ = Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
+                .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct RunGuard(Arc<Mutex<TaskControl>>);
 impl RunGuard {
-    fn acquire() -> Result<Self, &'static str> {
-        DOWNLOADING
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Self)
-            .map_err(|_| "download_busy")
+    fn acquire(pending: HashSet<String>) -> Result<Self, &'static str> {
+        let mut downloads = DOWNLOADS.lock().map_err(|_| "download_failed")?;
+        if downloads.exiting || downloads.batch.is_some() {
+            return Err("download_busy");
+        }
+        let control = Arc::new(Mutex::new(TaskControl {
+            pending,
+            ..Default::default()
+        }));
+        downloads.batch = Some(control.clone());
+        Ok(Self(control))
     }
 }
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        DOWNLOADING.store(false, Ordering::Release);
+        if let Ok(mut control) = self.0.lock() {
+            control.stop();
+        }
+        if let Ok(mut downloads) = DOWNLOADS.lock() {
+            downloads.batch = None;
+        }
     }
+}
+
+pub(crate) fn shutdown_downloads() {
+    let batch = DOWNLOADS.lock().ok().and_then(|mut downloads| {
+        downloads.exiting = true;
+        downloads.batch.clone()
+    });
+    if let Some(batch) = batch
+        && let Ok(mut control) = batch.lock()
+    {
+        control.exiting = true;
+        control.stop();
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_download(window: WebviewWindow, id: String) -> Result<bool, String> {
+    super::require_main(&window)?;
+    if id.is_empty() || id.len() > 128 {
+        return Err("invalid_request".into());
+    }
+    let batch = DOWNLOADS
+        .lock()
+        .map_err(|_| "download_failed")?
+        .batch
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        batch.map_or(Ok(false), |batch| {
+            Ok(batch.lock().map_err(|_| "download_failed")?.cancel(&id))
+        })
+    })
+    .await
+    .map_err(|_| "download_failed")?
 }
 
 #[derive(Deserialize)]
@@ -350,6 +474,9 @@ fn build_command(
 #[derive(Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum TaskEvent {
+    Cancelled {
+        id: String,
+    },
     Running {
         id: String,
         percent: u8,
@@ -441,6 +568,8 @@ fn run_process(
     mut cmd: Command,
     destination: &Path,
     format: &str,
+    task_id: &str,
+    control: &Mutex<TaskControl>,
     mut progress: impl FnMut(u8),
 ) -> Result<(PathBuf, Option<u32>), &'static str> {
     // A separate file drains stderr without blocking stdout. Only read its tail for classification.
@@ -448,11 +577,14 @@ fn run_process(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(stderr.try_clone().map_err(|_| "output_unavailable")?);
-    let mut child = cmd.spawn().map_err(|_| "yt_dlp_unavailable")?;
+    let stdout = control
+        .lock()
+        .map_err(|_| "download_failed")?
+        .spawn(task_id, cmd)?;
     let mut output = None;
     let mut height = None;
     let mut previous = 0;
-    if let Some(stdout) = child.stdout.take() {
+    if let Some(stdout) = stdout {
         let mut reader = BufReader::new(stdout);
         loop {
             let mut line = Vec::new();
@@ -460,8 +592,7 @@ fn run_process(
             match read {
                 Ok(0) => break,
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    control.lock().map_err(|_| "download_failed")?.stop();
                     return Err("download_failed");
                 }
                 _ => {}
@@ -487,7 +618,27 @@ fn run_process(
             }
         }
     }
-    let status = child.wait().map_err(|_| "download_failed")?;
+    let status = loop {
+        {
+            let mut state = control.lock().map_err(|_| "download_failed")?;
+            if state.is_cancelled(task_id) {
+                return Err("download_cancelled");
+            }
+            let (_, child) = state.child.as_mut().ok_or("download_failed")?;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    state.child = None;
+                    break status;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    state.stop();
+                    return Err("download_failed");
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     if (status.success() || status.code() == Some(101))
         && let Some(path) = output
     {
@@ -518,7 +669,7 @@ pub(crate) async fn run_download_queue(
     let mut ids = HashSet::new();
     if requests
         .iter()
-        .any(|task| task.id.is_empty() || task.id.len() > 128 || !ids.insert(&task.id))
+        .any(|task| task.id.is_empty() || task.id.len() > 128 || !ids.insert(task.id.clone()))
     {
         return Err("invalid_request".into());
     }
@@ -536,9 +687,9 @@ pub(crate) async fn run_download_queue(
             .clone(),
     );
     let auth = super::download_auth::load(window.app_handle())?;
-    let guard = RunGuard::acquire()?;
+    let guard = RunGuard::acquire(ids)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
+        let control = &guard.0;
         fs::create_dir_all(&destination).map_err(|_| "output_unavailable")?;
         let destination = fs::canonicalize(destination).map_err(|_| "output_unavailable")?;
         let ytdlp = super::dependencies::download_ytdlp(&dependencies)?;
@@ -549,42 +700,67 @@ pub(crate) async fn run_download_queue(
             let send = |event| {
                 let _ = events.send(event);
             };
-            send(TaskEvent::Running {
-                id: id.clone(),
-                percent: 0,
-            });
-            let result = validate(&request).and_then(|options| {
-                let (cmd, _cookies) = build_command(
-                    &ytdlp,
-                    ffmpeg.as_deref(),
-                    &destination,
-                    &options,
-                    &proxy,
-                    &auth,
-                )?;
-                let result = run_process(cmd, &destination, &options.format, |percent| {
-                    send(TaskEvent::Running {
-                        id: id.clone(),
-                        percent,
-                    })
+            let cancelled = control
+                .lock()
+                .map_err(|_| "download_failed")?
+                .is_cancelled(&id);
+            let result = if cancelled {
+                Err("download_cancelled")
+            } else {
+                send(TaskEvent::Running {
+                    id: id.clone(),
+                    percent: 0,
                 });
-                if ffmpeg.is_none() && result == Err("format_unavailable") {
-                    return Err("ffmpeg_or_format_unavailable");
-                }
-                result.map(|(path, height)| {
-                    let height = if options.video {
-                        ffmpeg
-                            .as_deref()
-                            .and_then(|exe| downloaded_video_height(exe, &path))
-                            .or(height)
-                    } else {
-                        None
-                    };
-                    (path, height)
+                validate(&request).and_then(|options| {
+                    let (cmd, _cookies) = build_command(
+                        &ytdlp,
+                        ffmpeg.as_deref(),
+                        &destination,
+                        &options,
+                        &proxy,
+                        &auth,
+                    )?;
+                    let result = run_process(
+                        cmd,
+                        &destination,
+                        &options.format,
+                        &id,
+                        control,
+                        |percent| {
+                            send(TaskEvent::Running {
+                                id: id.clone(),
+                                percent,
+                            })
+                        },
+                    );
+                    if ffmpeg.is_none() && result == Err("format_unavailable") {
+                        return Err("ffmpeg_or_format_unavailable");
+                    }
+                    result.map(|(path, height)| {
+                        let height = if options.video {
+                            ffmpeg
+                                .as_deref()
+                                .and_then(|exe| downloaded_video_height(exe, &path))
+                                .or(height)
+                        } else {
+                            None
+                        };
+                        (path, height)
+                    })
                 })
-            });
-            let event = match result {
+            };
+            let mut state = control.lock().map_err(|_| "download_failed")?;
+            let cancelled = state.is_cancelled(&id);
+            state.pending.remove(&id);
+            state.cancelled.remove(&id);
+            drop(state);
+            let event = match if cancelled {
+                Err("download_cancelled")
+            } else {
+                result
+            } {
                 Ok((path, height)) => TaskEvent::Completed { id, path, height },
+                Err("download_cancelled") => TaskEvent::Cancelled { id },
                 Err(error) => TaskEvent::Failed { id, error },
             };
             // Progress is streamed; terminal states are returned once, after the batch.
@@ -713,6 +889,37 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
 
     #[cfg(unix)]
     #[test]
+    fn cancelling_silent_process_leaves_other_tasks_pending() {
+        let control = Mutex::new(TaskControl {
+            pending: ["first".to_owned(), "next".to_owned()].into(),
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, started) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "echo QT_PROGRESS:1%; sleep 5 & wait"]);
+                run_process(command, dir.path(), "mp4", "first", &control, |_| {
+                    let _ = ready.send(());
+                })
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            let start = Instant::now();
+            {
+                let mut state = control.lock().unwrap();
+                assert!(!state.cancel("unknown"));
+                assert!(state.cancel("first"));
+                assert!(!state.is_cancelled("next"));
+                assert!(state.child.is_none());
+            }
+            assert_eq!(worker.join().unwrap(), Err("download_cancelled"));
+            assert!(start.elapsed() < Duration::from_secs(3));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn runner_distinguishes_progress_from_confirmed_output() {
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().canonicalize().unwrap();
@@ -723,7 +930,14 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
             .arg(&file).arg(&marker);
         let mut progress = Vec::new();
         assert_eq!(
-            run_process(command, &destination, "mp4", |value| progress.push(value)),
+            run_process(
+                command,
+                &destination,
+                "mp4",
+                "fixture",
+                &Mutex::default(),
+                |value| progress.push(value)
+            ),
             Ok((file.clone(), Some(360)))
         );
         assert_eq!(progress, [40, 99]);
@@ -733,7 +947,14 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
             .args(["-c", "printf '%s\\n' \"$1\" 'QT_HEIGHT:NA'", "fixture"])
             .arg(&marker);
         assert_eq!(
-            run_process(command, &destination, "mp4", |_| {}),
+            run_process(
+                command,
+                &destination,
+                "mp4",
+                "fixture",
+                &Mutex::default(),
+                |_| {}
+            ),
             Ok((file, None))
         );
 
@@ -743,14 +964,28 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
             "printf '%s\\n' 'ERROR: Requested format is not available' >&2; exit 1",
         ]);
         assert_eq!(
-            run_process(command, &destination, "mp4", |_| {}),
+            run_process(
+                command,
+                &destination,
+                "mp4",
+                "fixture",
+                &Mutex::default(),
+                |_| {}
+            ),
             Err("format_unavailable")
         );
 
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exit 0"]);
         assert_eq!(
-            run_process(command, &destination, "mp4", |_| {}),
+            run_process(
+                command,
+                &destination,
+                "mp4",
+                "fixture",
+                &Mutex::default(),
+                |_| {}
+            ),
             Err("download_failed")
         );
     }

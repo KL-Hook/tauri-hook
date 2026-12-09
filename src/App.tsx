@@ -2,6 +2,8 @@ import {
   useEffect,
   useLayoutEffect,
   useState,
+  lazy,
+  Suspense,
   type CSSProperties,
   type MouseEvent,
 } from "react";
@@ -55,9 +57,12 @@ import {
   type LanguageCode,
 } from "@/lib/i18n";
 import { effectiveQuality } from "@/lib/download-media";
-import { DownloadPage, type DownloadTask } from "@/DownloadPage";
-import { DependenciesPage } from "@/DependenciesPage";
+import type { DownloadTask } from "@/DownloadPage";
 import "./App.css";
+
+const DownloadPage = lazy(() => import("@/DownloadPage").then((module) => ({ default: module.DownloadPage })));
+const DependenciesPage = lazy(() => import("@/DependenciesPage").then((module) => ({ default: module.DependenciesPage })));
+
 
 type Page = "download" | "plugins" | "dependencies" | "settings";
 
@@ -450,6 +455,12 @@ function WindowControls({ t }: { t: (typeof translations)[LanguageCode] }) {
 
 function App() {
   const [page, setPage] = useState<Page>("download");
+  const [dependenciesOpened, setDependenciesOpened] = useState(false);
+
+  function changePage(nextPage: Page) {
+    if (nextPage === "dependencies") setDependenciesOpened(true);
+    setPage(nextPage);
+  }
   const [queue, setQueue] = useState<DownloadTask[]>([]);
   const [downloading, setDownloading] = useState(false);
 
@@ -481,7 +492,7 @@ function App() {
   async function startDownloads() {
     if (!isTauri() || downloading) return;
     const requests = queue
-      .filter((task) => !task.status || task.status === "waiting" || task.status === "failed")
+      .filter((task) => !task.status || task.status === "waiting" || task.status === "failed" || task.status === "cancelled")
       .map(({ id, url, quality, heights, selectedHeight, format }) => ({
         id,
         url,
@@ -494,6 +505,7 @@ function App() {
     type TaskEvent =
       | { id: string; status: "running"; percent: number }
       | { id: string; status: "completed"; path: string; height?: number | null }
+      | { id: string; status: "cancelled" }
       | { id: string; status: "failed"; error: string };
     const ids = new Set(requests.map(({ id }) => id));
     const terminal = new Set<string>();
@@ -671,7 +683,7 @@ function App() {
       style={{ "--sidebar-width": "13rem" } as CSSProperties}
       className="h-full min-h-0"
     >
-      <AppSidebar language={language} page={page} onPageChange={setPage} />
+      <AppSidebar language={language} page={page} onPageChange={changePage} />
       <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
         {page !== "download" && <header
           className="app-titlebar flex h-12 shrink-0 items-center gap-2 border-b px-3"
@@ -692,8 +704,14 @@ function App() {
           </h1>
           <WindowControls t={t} />
         </header>}
-        <DownloadPage language={language} active={page === "download"} queue={queue} setQueue={setQueue} downloading={downloading} onStartDownloads={startDownloads} onStartWindowDrag={startWindowDrag} />
-        <DependenciesPage language={language} active={page === "dependencies"} />
+        <Suspense fallback={page === "download" && <main className="min-h-0 flex-1" aria-busy="true" />}>
+          <DownloadPage language={language} active={page === "download"} queue={queue} setQueue={setQueue} downloading={downloading} onStartDownloads={startDownloads} onStartWindowDrag={startWindowDrag} />
+        </Suspense>
+        {dependenciesOpened && (
+          <Suspense fallback={page === "dependencies" && <main className="min-h-0 flex-1" aria-busy="true" />}>
+            <DependenciesPage language={language} active={page === "dependencies"} />
+          </Suspense>
+        )}
         {page === "plugins" ? (
           <main className="grid min-h-0 flex-1 place-items-center px-4 text-sm text-muted-foreground">
             {pageMessages.noPlugins}

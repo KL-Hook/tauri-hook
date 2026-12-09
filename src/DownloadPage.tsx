@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type MouseEvent } from "react";
 import {
-  ListChecks, FolderOpen, Settings2, FileVideo, Globe2, Music2, Play, Trash2, Maximize2, Minus, X, ClipboardPaste, ListPlus,
+  ListChecks, FolderOpen, Settings2, FileVideo, Globe2, Music2, Play, Trash2, Maximize2, Minus, X, ClipboardPaste, ListPlus, Ban,
 } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -48,7 +48,7 @@ export type DownloadTask = {
   host: string;
   quality?: string;
   format: string;
-  status?: Exclude<(typeof filters)[number], "all">;
+  status?: QueueStatus;
   error?: string;
   progress?: number;
   outputPath?: string;
@@ -132,16 +132,18 @@ function TaskThumbnail({ task }: { task: DownloadTask }) {
     </div>
   );
 }
-const filters = ["all", "waiting", "running", "completed", "failed"] as const;
+const filters = ["all", "waiting", "running", "completed", "failed", "cancelled"] as const;
+type QueueStatus = Exclude<(typeof filters)[number], "all">;
 const qualityOptions = ["best", "4320p", "2160p", "1440p", "1080p", "720p", "480p", "360p"] as const;
 type QualityKey = (typeof qualityOptions)[number];
 const MAX_QUEUE_TASKS = 1000;
 const queueBadgeClass = "rounded bg-muted px-1.5 py-0.5";
-const statusColors = {
+const statusColors: Record<QueueStatus, string> = {
   waiting: "bg-amber-100/10 text-amber-100 dark:text-amber-200",
   running: "bg-yellow-400/15 text-yellow-300",
   completed: "bg-emerald-400/15 text-emerald-300",
   failed: "bg-destructive/15 text-red-300",
+  cancelled: "bg-muted text-muted-foreground",
 };
 
 function siteBadge(host: string) {
@@ -193,13 +195,33 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
   const [error, setError] = useState<"invalidLink" | "duplicateLink" | "clipboardUnavailable" | "queueFull" | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [folderError, setFolderError] = useState<string>();
+  const [cancelError, setCancelError] = useState<string>();
+  const [cancelling, setCancelling] = useState<Set<string>>(() => new Set());
+  const cancelErrorText = language === "zh-Hans" ? "无法取消下载，请重试。"
+    : language === "zh-Hant" ? "無法取消下載，請重試。" : "Could not cancel the download. Try again.";
+
+  async function cancelTask(id: string) {
+    setCancelError(undefined);
+    setCancelling((current) => new Set(current).add(id));
+    try {
+      await invoke<boolean>("cancel_download", { id });
+    } catch {
+      setCancelError(id);
+    } finally {
+      setCancelling((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+    }
+  }
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const labels = language === "zh-Hans"
-    ? { settings: "视频认证", select: "选择", exitSelection: "取消选择", folder: "打开所在文件夹", folderError: "无法打开所在文件夹", remove: "删除任务", close: "关闭已完成任务", selectAll: "全选", selectTask: "选择任务", deleteSelected: "删除所选", retryQuality: "重试读取分辨率", checkingQuality: "正在读取分辨率…", qualityUnavailable: "未获取到分辨率", qualityNeedsAuth: "YouTube 要求登录验证" }
+    ? { settings: "视频认证", select: "选择", exitSelection: "取消选择", folder: "打开所在文件夹", folderError: "无法打开所在文件夹", remove: "删除任务", close: "关闭已完成任务", cancelDownload: "取消下载", selectAll: "全选", selectTask: "选择任务", deleteSelected: "删除所选", retryQuality: "重试读取分辨率", checkingQuality: "正在读取分辨率…", qualityUnavailable: "未获取到分辨率", qualityNeedsAuth: "YouTube 要求登录验证" }
     : language === "zh-Hant"
-      ? { settings: "影片驗證", select: "選擇", exitSelection: "取消選擇", folder: "開啟所在資料夾", folderError: "無法開啟所在資料夾", remove: "刪除工作", close: "關閉已完成工作", selectAll: "全選", selectTask: "選擇工作", deleteSelected: "刪除所選", retryQuality: "重試讀取解析度", checkingQuality: "正在讀取解析度…", qualityUnavailable: "未取得解析度", qualityNeedsAuth: "YouTube 要求登入驗證" }
-      : { settings: "Video authentication", select: "Select", exitSelection: "Exit selection", folder: "Open containing folder", folderError: "Could not open the containing folder", remove: "Remove task", close: "Dismiss completed task", selectAll: "Select all", selectTask: "Select task", deleteSelected: "Delete selected", retryQuality: "Retry resolution check", checkingQuality: "Checking resolutions…", qualityUnavailable: "Resolutions unavailable", qualityNeedsAuth: "YouTube requires sign-in verification" };
+      ? { settings: "影片驗證", select: "選擇", exitSelection: "取消選擇", folder: "開啟所在資料夾", folderError: "無法開啟所在資料夾", remove: "刪除工作", close: "關閉已完成工作", cancelDownload: "取消下載", selectAll: "全選", selectTask: "選擇工作", deleteSelected: "刪除所選", retryQuality: "重試讀取解析度", checkingQuality: "正在讀取解析度…", qualityUnavailable: "未取得解析度", qualityNeedsAuth: "YouTube 要求登入驗證" }
+      : { settings: "Video authentication", select: "Select", exitSelection: "Exit selection", folder: "Open containing folder", folderError: "Could not open the containing folder", remove: "Remove task", close: "Dismiss completed task", cancelDownload: "Cancel download", selectAll: "Select all", selectTask: "Select task", deleteSelected: "Delete selected", retryQuality: "Retry resolution check", checkingQuality: "Checking resolutions…", qualityUnavailable: "Resolutions unavailable", qualityNeedsAuth: "YouTube requires sign-in verification" };
   const queueFull = language === "zh-Hans" ? "队列最多可添加 1000 项。" : language === "zh-Hant" ? "佇列最多可新增 1000 項。" : "The queue can hold up to 1000 tasks.";
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchInput, setBatchInput] = useState("");
@@ -209,7 +231,7 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
   const selectableTasks = visibleTasks.filter(canRemoveTask);
   const selectedCount = selectableTasks.filter(({ id }) => selectedIds.has(id)).length;
   const allSelected = selectedCount > 0 && selectedCount === selectableTasks.length;
-  const runnable = queue.filter((task) => (task.status ?? "waiting") === "waiting" || task.status === "failed").length;
+  const runnable = queue.filter((task) => (task.status ?? "waiting") === "waiting" || task.status === "failed" || task.status === "cancelled").length;
   const errors = language === "zh-Hans" ? {
     cookieBrowser: "所选浏览器或配置文件已不可用，请在「视频认证」中重新选择。",
     cookieFile: "无法读取 Cookie 文件，请在「视频认证」中重新选择。",
@@ -457,7 +479,7 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                     disabled={disabled}
                     onClick={() => { setFilter(status); setSelectedIds(new Set()); }}
                     className="rounded-lg px-2 text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground">
-                    {t[status]}
+                    {status === "all" ? t.all : t[status]}
                     <span className="rounded-full bg-muted px-1.5 text-xs tabular-nums">{count}</span>
                   </Button>
                 );
@@ -538,6 +560,7 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                         )}
                         <span className={queueBadgeClass}>{task.format}</span>
                       </div>
+                      {cancelError === task.id && task.submitted && <p role="alert" className="mt-2 text-xs text-destructive">{cancelErrorText}</p>}
                       {folderError === task.id && <p role="alert" className="mt-2 text-xs text-destructive">{labels.folderError}</p>}
                       {task.status === "failed" && <p className="mt-2 text-xs text-destructive">
                         {downloadError(task.error ?? "download_failed")}
@@ -547,6 +570,12 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                       <Button type="button" variant="ghost" size="icon-sm" title={labels.folder} aria-label={labels.folder}
                         onClick={() => openFolder(task)}>
                         <FolderOpen aria-hidden="true" />
+                      </Button>
+                    )}
+                    {task.submitted && isTauri() && (
+                      <Button type="button" variant="ghost" size="icon-sm" title={labels.cancelDownload}
+                        aria-label={labels.cancelDownload} disabled={cancelling.has(task.id)} onClick={() => void cancelTask(task.id)}>
+                        <Ban aria-hidden="true" />
                       </Button>
                     )}
                     {canRemoveTask(task) && (

@@ -64,11 +64,30 @@ fn channel(dir: &Path) -> Channel {
     }
 }
 
+fn preferred_channels(preferred: Channel) -> [Channel; 2] {
+    match preferred {
+        Channel::Bundled => [Channel::Bundled, Channel::Stable],
+        Channel::Stable => [Channel::Stable, Channel::Bundled],
+    }
+}
+
 fn status(dir: &Path) -> YtdlpStatus {
+    let bundled = bundled_path().map_or(BundledYtdlpStatus::Unavailable, |path| probe(&path));
+    let stable = probe(&dir.join(NAME));
+    let selected = preferred_channels(channel(dir))
+        .into_iter()
+        .find(|candidate| {
+            let status = match candidate {
+                Channel::Bundled => &bundled,
+                Channel::Stable => &stable,
+            };
+            matches!(status, BundledYtdlpStatus::Ready { .. })
+        })
+        .unwrap_or(Channel::Stable);
     YtdlpStatus {
-        bundled: bundled_path().map_or(BundledYtdlpStatus::Unavailable, |path| probe(&path)),
-        stable: probe(&dir.join(NAME)),
-        selected: channel(dir),
+        bundled,
+        stable,
+        selected,
     }
 }
 
@@ -468,6 +487,27 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ytdlp_falls_back_when_preferred_binary_cannot_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken");
+        fs::write(&broken, b"unusable").unwrap();
+        let ready = dir.path().join("ready");
+        fs::write(&ready, b"#!/bin/sh\nprintf '2026.12.06\\n'\n").unwrap();
+        fs::set_permissions(&ready, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            resolve_ytdlp(Channel::Stable, Some(ready.clone()), broken.clone()),
+            Some(ready.clone())
+        );
+        assert_eq!(
+            resolve_ytdlp(Channel::Bundled, Some(broken), ready.clone()),
+            Some(ready)
+        );
+    }
+
     #[test]
     fn invalid_stable_binary_does_not_replace_existing_binary() {
         let dir = tempfile::tempdir().unwrap();
@@ -479,7 +519,7 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Dependency {
     Ytdlp,
@@ -508,6 +548,7 @@ impl Dependency {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Source {
     Managed,
+    Bundled,
     System,
 }
 
@@ -525,6 +566,8 @@ pub(crate) struct DependencySourceStatus {
     system: SystemBinary,
     #[serde(skip_serializing_if = "Option::is_none")]
     managed: Option<SystemBinary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundled: Option<SystemBinary>,
 }
 
 pub(super) fn probe_output_line(
@@ -633,21 +676,57 @@ fn resolve_system(dependency: Dependency) -> SystemBinary {
 }
 
 fn source_choice(dir: &Path, dependency: Dependency) -> Source {
-    if fs::read_to_string(dir.join(dependency.source_file())).is_ok_and(|value| value == "system") {
-        Source::System
-    } else {
-        Source::Managed
+    match fs::read_to_string(dir.join(dependency.source_file())).as_deref() {
+        Ok("system") => Source::System,
+        Ok("managed") => Source::Managed,
+        Ok("bundled") if dependency == Dependency::Ffmpeg => Source::Bundled,
+        _ if dependency == Dependency::Ffmpeg => Source::Bundled,
+        _ => Source::Managed,
     }
 }
 
 pub(super) fn source_status(dir: &Path, dependency: Dependency) -> DependencySourceStatus {
+    let mut source = source_choice(dir, dependency);
+    let system = resolve_system(dependency);
+    let (managed, bundled) = if dependency == Dependency::Ffmpeg {
+        let managed = super::ffmpeg::managed_status(dir);
+        let bundled = super::ffmpeg::bundled_status();
+        source = effective_ffmpeg_source(source, &managed, &bundled, &system);
+        (Some(managed), Some(bundled))
+    } else {
+        (None, None)
+    };
     DependencySourceStatus {
-        source: source_choice(dir, dependency),
-        system: resolve_system(dependency),
-        managed: match dependency {
-            Dependency::Ffmpeg => Some(super::ffmpeg::managed_status(dir)),
-            Dependency::Ytdlp => None,
-        },
+        source,
+        system,
+        managed,
+        bundled,
+    }
+}
+
+fn effective_ffmpeg_source(
+    preferred: Source,
+    managed: &SystemBinary,
+    bundled: &SystemBinary,
+    system: &SystemBinary,
+) -> Source {
+    let ready = |binary: &SystemBinary| matches!(binary, SystemBinary::Ready { .. });
+    ffmpeg_sources(preferred)
+        .iter()
+        .copied()
+        .find(|source| match source {
+            Source::Managed => ready(managed),
+            Source::Bundled => ready(bundled),
+            Source::System => preferred == Source::System || ready(system),
+        })
+        .unwrap_or(Source::Managed)
+}
+
+fn ffmpeg_sources(preferred: Source) -> &'static [Source] {
+    match preferred {
+        Source::Managed => &[Source::Managed, Source::Bundled, Source::System],
+        Source::Bundled => &[Source::Bundled, Source::Managed, Source::System],
+        Source::System => &[Source::System],
     }
 }
 
@@ -688,7 +767,12 @@ pub(crate) async fn set_dependency_source(
         if source == Source::System && !matches!(&status.system, SystemBinary::Ready { .. }) {
             return Err("The system executable is unavailable".into());
         }
+        if source == Source::Bundled && !matches!(&status.bundled, Some(SystemBinary::Ready { .. }))
+        {
+            return Err("The bundled FFmpeg is unavailable".into());
+        }
         let value = match source {
+            Source::Bundled => "bundled",
             Source::Managed => "managed",
             Source::System => "system",
         };
@@ -706,13 +790,18 @@ pub(crate) fn download_ytdlp(dir: &Path) -> Result<PathBuf, &'static str> {
     {
         return system_path(Dependency::Ytdlp).ok_or("yt_dlp_unavailable");
     }
-    let selected = match channel(dir) {
-        Channel::Bundled => bundled_path(),
-        Channel::Stable => Some(dir.join(NAME)),
-    };
-    selected
-        .filter(|path| matches!(probe(path), BundledYtdlpStatus::Ready { .. }))
-        .ok_or("yt_dlp_unavailable")
+    resolve_ytdlp(channel(dir), bundled_path(), dir.join(NAME)).ok_or("yt_dlp_unavailable")
+}
+
+fn resolve_ytdlp(preferred: Channel, bundled: Option<PathBuf>, stable: PathBuf) -> Option<PathBuf> {
+    preferred_channels(preferred)
+        .into_iter()
+        .filter_map(|candidate| match candidate {
+            Channel::Bundled => bundled.as_deref(),
+            Channel::Stable => Some(stable.as_path()),
+        })
+        .find(|path| matches!(probe(path), BundledYtdlpStatus::Ready { .. }))
+        .map(Path::to_path_buf)
 }
 
 fn system_path(dependency: Dependency) -> Option<PathBuf> {
@@ -723,10 +812,17 @@ fn system_path(dependency: Dependency) -> Option<PathBuf> {
 }
 
 pub(crate) fn download_ffmpeg(dir: &Path) -> Option<PathBuf> {
-    if source_choice(dir, Dependency::Ffmpeg) == Source::Managed
-        && let SystemBinary::Ready { path, .. } = super::ffmpeg::managed_status(dir)
-    {
-        return Some(path);
-    }
-    system_path(Dependency::Ffmpeg)
+    ffmpeg_sources(source_choice(dir, Dependency::Ffmpeg))
+        .iter()
+        .find_map(|source| {
+            let status = match source {
+                Source::Managed => super::ffmpeg::managed_status(dir),
+                Source::Bundled => super::ffmpeg::bundled_status(),
+                Source::System => resolve_system(Dependency::Ffmpeg),
+            };
+            match status {
+                SystemBinary::Ready { path, .. } => Some(path),
+                _ => None,
+            }
+        })
 }

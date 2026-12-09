@@ -79,6 +79,24 @@ fn verified_version(dir: &Path) -> Option<String> {
     Some(version)
 }
 
+pub(super) fn bundled_status() -> SystemBinary {
+    if !cfg!(target_os = "linux")
+        || !tauri::utils::platform::current_exe()
+            .is_ok_and(|path| path == Path::new("/usr/bin/tauri-hook"))
+    {
+        return SystemBinary::Missing;
+    }
+    let dir = Path::new("/usr/lib/tauri-hook/ffmpeg");
+    let path = dir.join(FFMPEG);
+    if !path.is_file() {
+        return SystemBinary::Missing;
+    }
+    match verified_version(dir) {
+        Some(version) => SystemBinary::Ready { path, version },
+        None => SystemBinary::Unavailable { path },
+    }
+}
+
 pub(super) fn managed_status(dir: &Path) -> SystemBinary {
     let Ok(digest) = fs::read_to_string(dir.join(ACTIVE)) else {
         return SystemBinary::Missing;

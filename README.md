@@ -59,7 +59,7 @@ cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D w
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 已配置为 `bun run dev` / `bun run build`。开发服务器使用 `http://localhost:1420`，`strictPort: true`：如果端口已被其他 Vite 进程占用，`tauri dev` 会因为 Vite 命令锁而退出。请先停止占用该项目端口的 Vite/Tauri 实例，再启动，不要同时启动多个同项目 dev server。
+Tauri 开发时运行 `bun run dev`。打包时，`scripts/build-tauri-frontend.ts` 执行前端构建，并在产物内容相同时保留 `dist` 的文件时间戳，方便 Cargo 复用编译缓存。开发服务器使用 `http://localhost:1420`，`strictPort: true`：如果端口已被其他 Vite 进程占用，`tauri dev` 会因为 Vite 命令锁而退出。请先停止占用该项目端口的 Vite/Tauri 实例，再启动，不要同时启动多个同项目 dev server。
 
 ## 前端结构和界面行为
 
@@ -174,12 +174,27 @@ Linux 出现白屏或绘制异常时，可从终端运行 `tauri-hook --disable-
 
 桌面端在单条或批量入队后，使用所选 yt-dlp 查询标题、封面地址和时长。队列通过 WebView 加载封面，B 站封面地址会转为 HTTPS，加载失败时显示媒体图标。下载时 Rust 串行运行队列，通过 Tauri IPC 回传进度和输出路径。文件保存在系统下载目录下的 `QT-Hook` 文件夹。音视频合并、音频提取和 MKV 输出需要 FFmpeg。在「依赖 → FFmpeg」可下载、更新应用管理版，或选择系统版。应用管理版会校验发行资产的 SHA-256；GitHub API 不可用时会改用发行页提供的校验文件，并在 `ffmpeg` 与 `ffprobe` 都可运行后启用新版本；尚未安装时会探测 PATH 和常见安装路径。 [Youwee 下载实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/download.rs) · [Youwee 元数据实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/video.rs)
 
-在本地开发并验证内置 yt-dlp 时，运行 `bun run dev:bundled`。
+## Linux 安装包分类
 
-### 打包 yt-dlp 内置版
+| 构建类型 | 随包安装的工具 | 构建命令 |
+| --- | --- | --- |
+| `lite` | 无 | `bun run build:deb lite` |
+| `full` | yt-dlp、FFmpeg 和 FFprobe | `bun run build:deb full` |
+| `ytdlp` | 仅 yt-dlp | `bun run build:deb ytdlp` |
+| `ffmpeg` | 仅 FFmpeg 和 FFprobe | `bun run build:deb ffmpeg` |
 
-在 Linux x64 上运行 `bun run build:bundled --debug --bundles deb` 可生成验证用安装包。正式构建可省略 `--debug`。脚本按本机 Rust 目标架构准备固定版本的官方 yt-dlp，并用锁定的 SHA-256 校验文件。普通前端构建和开发模式仍可在没有内置文件时运行。
+在目标 Linux 架构上构建，输出位于 `src-tauri/target/dist/`。加 `--debug` 可生成测试包。Lite 和 Full 使用相同的 Debian 包名和应用版本，可以作为同一个 GitHub Release 的两个附件。附件名和包内的 `/usr/lib/tauri-hook/edition` 记录构建类型。
 
-交叉构建时先运行 `bun run scripts/prepare-ytdlp.ts <目标三元组>`，再运行 `bun run tauri build --config src-tauri/tauri.sidecar.conf.json --target <目标三元组>`。安装包中的程序名为 `qt-hook-yt-dlp`，Windows 上带 `.exe` 后缀。依赖页通过读取这个程序的版本号显示内置版状态。
+「依赖 → yt-dlp」根据实际检测结果显示来源。Lite 和仅内置 FFmpeg 的安装包显示「稳定版」和「系统版」。随包附带 yt-dlp 时会显示「内置版」，检测到文件但无法运行时显示「不可用」。稳定版保存在应用本地数据目录，可在依赖页下载和更新，无需管理员权限。
 
-在「依赖 → yt-dlp」中可下载并切换至官方稳定版，安装后可更新或切回内置版。稳定版保存在应用本地数据目录，不需要管理员权限。
+### 本地开发与交叉构建
+
+`bun run tauri dev` 启动普通开发环境。`bun run dev:bundled` 用于验证内置 yt-dlp。脚本会准备固定版本的官方 yt-dlp，并校验锁定的 SHA-256。
+
+如果需要交叉构建仅内置 yt-dlp 的安装包，先运行 `bun run scripts/prepare-ytdlp.ts <目标三元组>`，再执行 `bun run tauri build --config src-tauri/tauri.sidecar.conf.json --target <目标三元组>`。内置程序名为 `qt-hook-yt-dlp`，Windows 上带 `.exe` 后缀。
+
+### Full 构建的 FFmpeg 下载
+
+`bun run build:deb full` 和 `bun run build:deb ffmpeg` 使用 `scripts/prepare-ffmpeg.ts` 中固定的 FFmpeg-Builds 发行标签、资产名和各架构 SHA-256。脚本校验 Linux x86_64 或 arm64 的静态 GPL 归档，提取 `ffmpeg` 与 `ffprobe` 并试运行，再将两个程序打入包。归档与提取文件缓存在 `src-tauri/binaries/ffmpeg/`，该目录已加入 Git 忽略规则。需要预先安装 `tar` 和 xz (`xz-utils`)。升级随包版本时，请同步更新脚本中的发行标签、构建名和两个架构的 SHA-256。
+
+也可以单独运行 `bun run prepare:ffmpeg` 准备并验证本机目标架构。发行 GPL 构建前，需检查上游许可证并确保对应源代码和构建信息可供分发。应用会在「依赖 → FFmpeg」显示可用的内置版，并保留用户选择的可用工具来源。

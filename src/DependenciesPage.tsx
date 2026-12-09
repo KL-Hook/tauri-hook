@@ -5,9 +5,9 @@ import { Film, RefreshCw, Terminal } from "lucide-react";
 import type { LanguageCode } from "@/lib/i18n";
 
 const messages = {
-  en: { engine: "Video download engine", media: "Processes and merges media files", pending: "Not checked", checking: "Checking…", missing: "Not bundled", unavailable: "Unavailable", install: "Download and switch", update: "Update", select: "Use", selected: "In use", checkUpdate: "Check for updates", latest: "Up to date", updateAvailable: "Available", checkFailed: "Could not check for updates", busy: "Working…", downloading: "Downloading stable release", verifying: "Verifying download…", retry: "Retry", error: "yt-dlp operation failed", notInstalled: "Not installed", versions: ["Bundled", "Stable"] },
-  "zh-Hans": { engine: "视频下载引擎", media: "用于处理和合并媒体文件", pending: "未检测", checking: "检测中…", missing: "未随包附带", unavailable: "不可用", install: "下载并切换", update: "更新", select: "使用", selected: "使用中", checkUpdate: "检测更新", latest: "已是最新版", updateAvailable: "可更新至", checkFailed: "检测更新失败", busy: "处理中…", downloading: "正在下载稳定版", verifying: "正在校验下载文件…", retry: "重试", error: "yt-dlp 操作失败", notInstalled: "未安装", versions: ["内置版", "稳定版"] },
-  "zh-Hant": { engine: "影片下載引擎", media: "用於處理和合併媒體檔案", pending: "未偵測", checking: "偵測中…", missing: "未隨套件附帶", unavailable: "無法使用", install: "下載並切換", update: "更新", select: "使用", selected: "使用中", checkUpdate: "檢查更新", latest: "已是最新版", updateAvailable: "可更新至", checkFailed: "檢查更新失敗", busy: "處理中…", downloading: "正在下載穩定版", verifying: "正在驗證下載檔案…", retry: "重試", error: "yt-dlp 操作失敗", notInstalled: "未安裝", versions: ["內建版", "穩定版"] },
+  en: { engine: "Video download engine", media: "Processes and merges media files", pending: "Not checked", checking: "Checking…", missing: "Not bundled", unavailable: "Unavailable", install: "Download and switch", update: "Update", select: "Use", selected: "In use", checkUpdate: "Check for updates", latest: "Up to date", updateAvailable: "Available", checkFailed: "Could not check for updates", busy: "Working…", downloading: "Downloading stable release", verifying: "Verifying download…", retry: "Retry", error: "yt-dlp operation failed", notInstalled: "Not installed", versions: { bundled: "Bundled", stable: "Stable" } },
+  "zh-Hans": { engine: "视频下载引擎", media: "用于处理和合并媒体文件", pending: "未检测", checking: "检测中…", missing: "未随包附带", unavailable: "不可用", install: "下载并切换", update: "更新", select: "使用", selected: "使用中", checkUpdate: "检测更新", latest: "已是最新版", updateAvailable: "可更新至", checkFailed: "检测更新失败", busy: "处理中…", downloading: "正在下载稳定版", verifying: "正在校验下载文件…", retry: "重试", error: "yt-dlp 操作失败", notInstalled: "未安装", versions: { bundled: "内置版", stable: "稳定版" } },
+  "zh-Hant": { engine: "影片下載引擎", media: "用於處理和合併媒體檔案", pending: "未偵測", checking: "偵測中…", missing: "未隨套件附帶", unavailable: "無法使用", install: "下載並切換", update: "更新", select: "使用", selected: "使用中", checkUpdate: "檢查更新", latest: "已是最新版", updateAvailable: "可更新至", checkFailed: "檢查更新失敗", busy: "處理中…", downloading: "正在下載穩定版", verifying: "正在驗證下載檔案…", retry: "重試", error: "yt-dlp 操作失敗", notInstalled: "未安裝", versions: { bundled: "內建版", stable: "穩定版" } },
 };
 
 type BundledStatus = { status: "checking" | "missing" | "unavailable" } | { status: "ready"; version: string };
@@ -18,17 +18,17 @@ type Channel = "bundled" | "stable";
 type YtdlpStatus = Record<Channel, BundledStatus> & { selected: Channel };
 
 type Dependency = "ytdlp" | "ffmpeg";
-type Source = "managed" | "system";
+type Source = "managed" | "bundled" | "system";
 type BinaryStatus =
   | { status: "missing" }
   | { status: "unavailable"; path: string }
   | { status: "ready"; path: string; version: string };
-type SystemStatus = { source: Source; system: BinaryStatus; managed?: BinaryStatus };
+type SystemStatus = { source: Source; system: BinaryStatus; managed?: BinaryStatus; bundled?: BinaryStatus };
 
 const ffmpegMessages = {
-  en: { managed: "App managed", downloading: "Downloading FFmpeg", extracting: "Extracting and checking FFmpeg…", error: "FFmpeg installation failed", networkHint: "Check the proxy in Settings → Network, then retry." },
-  "zh-Hans": { managed: "应用管理版", downloading: "正在下载 FFmpeg", extracting: "正在解压并检测 FFmpeg…", error: "FFmpeg 安装失败", networkHint: "请检查「设置 → 网络连接」中的代理设置，再重试。" },
-  "zh-Hant": { managed: "應用程式管理版", downloading: "正在下載 FFmpeg", extracting: "正在解壓縮並偵測 FFmpeg…", error: "FFmpeg 安裝失敗", networkHint: "請檢查「設定 → 網路連線」中的代理設定，再重試。" },
+  en: { bundled: "Bundled", managed: "App managed", downloading: "Downloading FFmpeg", extracting: "Extracting and checking FFmpeg…", error: "FFmpeg installation failed", networkHint: "Check the proxy in Settings → Network, then retry." },
+  "zh-Hans": { bundled: "内置版", managed: "应用管理版", downloading: "正在下载 FFmpeg", extracting: "正在解压并检测 FFmpeg…", error: "FFmpeg 安装失败", networkHint: "请检查「设置 → 网络连接」中的代理设置，再重试。" },
+  "zh-Hant": { bundled: "內建版", managed: "應用程式管理版", downloading: "正在下載 FFmpeg", extracting: "正在解壓縮並偵測 FFmpeg…", error: "FFmpeg 安裝失敗", networkHint: "請檢查「設定 → 網路連線」中的代理設定，再重試。" },
 };
 
 const systemMessages = {
@@ -205,6 +205,10 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
 
   const locked = Boolean(operation || checkingUpdate || refreshing || sourceBusy || ffmpegBusy);
   const stable = snapshot?.stable;
+  const bundledYtdlp = snapshot?.bundled.status;
+  const ytdlpChannels: Channel[] = bundledYtdlp === "ready" || bundledYtdlp === "unavailable"
+    ? ["bundled", "stable"]
+    : ["stable"];
   const upToDate = stable?.status === "ready" && stable.version === latestVersion;
   const rowClass = "grid gap-2 px-2 py-3";
   const rowHeaderClass = "flex min-h-7 flex-wrap items-center justify-between gap-x-4 gap-y-2";
@@ -222,12 +226,13 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
           const current = sources[id];
           const system = current?.system;
           const managed = current?.managed;
-          const selectedSystem = current?.source === "system" || (id === "ffmpeg" && managed?.status !== "ready" && system?.status === "ready");
+          const bundled = current?.bundled;
+          const selectedSystem = current?.source === "system";
           const systemLabel = !system ? (native && !sourceError[id] ? t.checking : t.pending)
             : system.status === "ready" ? system.version : sys[system.status];
           const managedLabel = !managed ? (native && !sourceError[id] ? t.checking : t.pending)
             : managed.status === "ready" ? managed.version : managed.status === "missing" ? t.notInstalled : t.unavailable;
-          const activeVersion = selectedSystem ? systemLabel : id === "ytdlp" ? label(snapshot?.selected ?? "bundled") : managedLabel;
+          const activeVersion = selectedSystem ? systemLabel : id === "ytdlp" ? label(snapshot?.selected ?? "bundled") : current?.source === "bundled" && bundled?.status === "ready" ? bundled.version : managedLabel;
           return (
             <section key={name} aria-label={name} className="rounded-2xl border bg-card p-4 text-card-foreground">
               <header className="flex items-center gap-3 border-b pb-3">
@@ -254,14 +259,14 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                 </Button>
               </header>
               <ul className="divide-y divide-border/70">
-                {id === "ytdlp" && (["bundled", "stable"] as const).map((channel, index) => {
+                {id === "ytdlp" && ytdlpChannels.map((channel) => {
                   const ready = snapshot?.[channel].status === "ready";
                   const selected = ready && !selectedSystem && snapshot?.selected === channel;
                   return (
                     <li key={channel} className={rowClass}>
                       <div className={rowHeaderClass}>
                         <div className="flex flex-wrap items-center gap-2 text-sm">
-                          <span className="font-medium">{t.versions[index]}</span>
+                          <span className="font-medium">{t.versions[channel]}</span>
                           <span className="text-xs tabular-nums text-muted-foreground">{label(channel)}</span>
                           {selected && inUse}
                         </div>
@@ -304,16 +309,30 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                     </li>
                   );
                 })}
+                {id === "ffmpeg" && bundled?.status === "ready" && (
+                  <li className={rowClass}>
+                    <div className={rowHeaderClass}>
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-medium">{ff.bundled}</span>
+                        <span className="text-xs tabular-nums text-muted-foreground">{bundled.version}</span>
+                        {current?.source === "bundled" && inUse}
+                      </div>
+                      {current?.source !== "bundled" && (
+                        <Button className="ml-auto" size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "bundled")}>{t.select}</Button>
+                      )}
+                    </div>
+                  </li>
+                )}
                 {id === "ffmpeg" && (
                   <li className={rowClass}>
                     <div className={rowHeaderClass}>
                       <div className="flex flex-wrap items-center gap-2 text-sm">
                         <span className="font-medium">{ff.managed}</span>
                         <span className="text-xs tabular-nums text-muted-foreground">{managedLabel}</span>
-                        {managed?.status === "ready" && !selectedSystem && inUse}
+                        {managed?.status === "ready" && current?.source === "managed" && inUse}
                       </div>
                       <div className={actionsClass}>
-                        {managed?.status === "ready" && current?.source === "system" ? (
+                        {managed?.status === "ready" && current?.source !== "managed" ? (
                           <Button size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "managed")}>{t.select}</Button>
                         ) : (
                           <Button size="sm" disabled={!native || locked || (!current && !sourceError[id])} onClick={() => void installFfmpeg()}>
