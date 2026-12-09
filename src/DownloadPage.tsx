@@ -1,11 +1,11 @@
 import { useEffect, useState, type FormEvent, type MouseEvent } from "react";
 import {
-  Clock3, FolderOpen, Settings2, FileVideo, Globe2, Music2, Play, Trash2, Maximize2, Minus, X, ClipboardPaste, ListPlus,
+  ListChecks, FolderOpen, Settings2, FileVideo, Globe2, Music2, Play, Trash2, Maximize2, Minus, X, ClipboardPaste, ListPlus,
 } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { DownloadSettings } from "@/DownloadSettings";
-import { effectiveQuality, youtubeCovers, youtubeVideoId } from "@/lib/download-media";
+import { completedResolution, effectiveQuality, youtubeCovers, youtubeVideoId } from "@/lib/download-media";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SidebarTrigger } from "@/components/ui/sidebar";
@@ -56,11 +56,22 @@ export type DownloadTask = {
   thumbnail?: string;
   duration?: number;
   previewResolved?: boolean;
+  previewNeedsAuth?: boolean;
   previewRevision?: number;
   heights?: number[];
+  selectedHeight?: number;
   outputHeight?: number;
   submitted?: boolean;
 };
+
+function canRemoveTask(task: DownloadTask) {
+  return !task.submitted && task.status !== "running";
+}
+
+function canChangeResolution(task: DownloadTask) {
+  return Boolean(task.quality) && !task.submitted
+    && (!task.status || task.status === "waiting" || task.status === "failed");
+}
 
 function parseDownloadUrl(value: string): URL {
   const url = new URL(value.trim());
@@ -182,30 +193,54 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
   const [error, setError] = useState<"invalidLink" | "duplicateLink" | "clipboardUnavailable" | "queueFull" | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [folderError, setFolderError] = useState<string>();
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const labels = language === "zh-Hans"
-    ? { settings: "下载设置", folder: "打开所在文件夹", folderError: "无法打开所在文件夹", remove: "删除任务" }
+    ? { settings: "视频认证", select: "选择", exitSelection: "取消选择", folder: "打开所在文件夹", folderError: "无法打开所在文件夹", remove: "删除任务", close: "关闭已完成任务", selectAll: "全选", selectTask: "选择任务", deleteSelected: "删除所选", retryQuality: "重试读取分辨率", checkingQuality: "正在读取分辨率…", qualityUnavailable: "未获取到分辨率", qualityNeedsAuth: "YouTube 要求登录验证" }
     : language === "zh-Hant"
-      ? { settings: "下載設定", folder: "開啟所在資料夾", folderError: "無法開啟所在資料夾", remove: "刪除工作" }
-      : { settings: "Download settings", folder: "Open containing folder", folderError: "Could not open the containing folder", remove: "Remove task" };
+      ? { settings: "影片驗證", select: "選擇", exitSelection: "取消選擇", folder: "開啟所在資料夾", folderError: "無法開啟所在資料夾", remove: "刪除工作", close: "關閉已完成工作", selectAll: "全選", selectTask: "選擇工作", deleteSelected: "刪除所選", retryQuality: "重試讀取解析度", checkingQuality: "正在讀取解析度…", qualityUnavailable: "未取得解析度", qualityNeedsAuth: "YouTube 要求登入驗證" }
+      : { settings: "Video authentication", select: "Select", exitSelection: "Exit selection", folder: "Open containing folder", folderError: "Could not open the containing folder", remove: "Remove task", close: "Dismiss completed task", selectAll: "Select all", selectTask: "Select task", deleteSelected: "Delete selected", retryQuality: "Retry resolution check", checkingQuality: "Checking resolutions…", qualityUnavailable: "Resolutions unavailable", qualityNeedsAuth: "YouTube requires sign-in verification" };
   const queueFull = language === "zh-Hans" ? "队列最多可添加 1000 项。" : language === "zh-Hant" ? "佇列最多可新增 1000 項。" : "The queue can hold up to 1000 tasks.";
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchInput, setBatchInput] = useState("");
   const [batchError, setBatchError] = useState<string>();
   const activeFilter = filter !== "all" && queue.some((task) => (task.status ?? "waiting") === filter) ? filter : "all";
   const visibleTasks = activeFilter === "all" ? queue : queue.filter((task) => (task.status ?? "waiting") === activeFilter);
+  const selectableTasks = visibleTasks.filter(canRemoveTask);
+  const selectedCount = selectableTasks.filter(({ id }) => selectedIds.has(id)).length;
+  const allSelected = selectedCount > 0 && selectedCount === selectableTasks.length;
   const runnable = queue.filter((task) => (task.status ?? "waiting") === "waiting" || task.status === "failed").length;
   const errors = language === "zh-Hans" ? {
+    cookieBrowser: "所选浏览器或配置文件已不可用，请在「视频认证」中重新选择。",
+    cookieFile: "无法读取 Cookie 文件，请在「视频认证」中重新选择。",
     yt_dlp_unavailable: "请在依赖页选择可用的 yt-dlp。", ffmpeg_required: "此任务需要 FFmpeg。请在依赖页安装后重试。",
     ffmpeg_or_format_unavailable: "找不到符合设置的单文件。安装 FFmpeg 后可合并音视频，也可调整格式或分辨率。",
     format_unavailable: "没有符合所选格式或分辨率的资源。", output_unavailable: "无法访问下载目录。", download_failed: "下载未完成，请检查链接、网络或所选格式。",
   } : language === "zh-Hant" ? {
+    cookieBrowser: "所選瀏覽器或設定檔已無法使用，請在「影片驗證」中重新選擇。",
+    cookieFile: "無法讀取 Cookie 檔案，請在「影片驗證」中重新選擇。",
     yt_dlp_unavailable: "請在依賴頁選擇可用的 yt-dlp。", ffmpeg_required: "此工作需要 FFmpeg。請在依賴頁安裝後重試。",
     ffmpeg_or_format_unavailable: "找不到符合設定的單一檔案。安裝 FFmpeg 後可合併影音，也可調整格式或解析度。",
     format_unavailable: "沒有符合所選格式或解析度的資源。", output_unavailable: "無法存取下載目錄。", download_failed: "下載未完成，請檢查連結、網路或所選格式。",
   } : {
+    cookieBrowser: "The selected browser or profile is unavailable. Select it again in Video authentication.",
+    cookieFile: "Could not read the cookie file. Select it again in Video authentication.",
     yt_dlp_unavailable: "Select an available yt-dlp version in Dependencies.", ffmpeg_required: "This task needs FFmpeg. Install it in Dependencies and retry.",
     ffmpeg_or_format_unavailable: "No single file matches these settings. Install FFmpeg to merge video and audio, or change the format or resolution.",
     format_unavailable: "No media matches the selected format or resolution.", output_unavailable: "The Downloads folder is unavailable.", download_failed: "Download failed. Check the link, connection, or selected format.",
+  };
+  const downloadError = (code: string) => {
+    switch (code) {
+      case "download_auth_browser_required":
+      case "download_auth_browser_unavailable":
+      case "download_auth_invalid_profile":
+        return errors.cookieBrowser;
+      case "download_auth_file_required":
+      case "download_auth_invalid_file":
+        return errors.cookieFile;
+      default:
+        return Object.prototype.hasOwnProperty.call(errors, code) ? errors[code as keyof typeof errors] : errors.download_failed;
+    }
   };
   const format = mode === "video" ? videoFormat : audioFormat;
 
@@ -248,6 +283,42 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
     } catch {
       setError("clipboardUnavailable");
     }
+  }
+
+  function changeDefaultQuality(value: QualityKey) {
+    setQuality(value);
+    setQueue((current) => current.map((task) => canChangeResolution(task)
+      ? { ...task, quality: value, selectedHeight: undefined }
+      : task));
+  }
+
+  function toggleSelectionMode() {
+    setSelectionMode(!selectionMode);
+    setSelectedIds(new Set());
+  }
+
+  function toggleSelection(ids: string[], checked: boolean) {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const id of ids) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  function removeTasks(ids: string[]) {
+    const removing = new Set(ids);
+    setQueue((current) => current.filter((task) => !removing.has(task.id) || !canRemoveTask(task)));
+    toggleSelection(ids, false);
+    setFolderError((current) => current && removing.has(current) ? undefined : current);
+  }
+
+  function retryQuality(id: string) {
+    setQueue((current) => current.map((task) => task.id === id && !task.submitted && canRemoveTask(task)
+      ? { ...task, previewResolved: false, previewRevision: (task.previewRevision ?? 0) + 1 }
+      : task));
   }
 
   function openFolder(task: DownloadTask) {
@@ -336,13 +407,9 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
               onClick={() => { setBatchError(undefined); setBatchOpen(true); }}>
               <ListPlus aria-hidden="true" />{t.batch}
             </Button>
-            <Button type="button" variant="outline" className="size-11 shrink-0 rounded-xl"
-              aria-label={labels.settings} title={labels.settings} onClick={() => setSettingsOpen(true)}>
-              <Settings2 aria-hidden="true" />
-            </Button>
           </div>
           <DownloadSettings language={language} open={settingsOpen} onOpenChange={setSettingsOpen}
-            onSaved={() => setQueue((tasks) => tasks.map((task) => (task.status ?? "waiting") === "waiting" && !task.submitted
+            onSaved={() => setQueue((tasks) => tasks.map((task) => (!task.status || task.status === "waiting" || task.status === "failed") && !task.submitted
               ? { ...task, previewResolved: false, previewRevision: (task.previewRevision ?? 0) + 1, heights: undefined } : task))} />
           <Sheet open={batchOpen} onOpenChange={(open) => { setBatchOpen(open); if (!open) setBatchError(undefined); }}>
             <SheetContent side="center" className="max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-xl overflow-hidden rounded-2xl border">
@@ -376,7 +443,7 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                 value={quality}
                 options={[...qualityOptions]}
                 labels={t.qualityOptions}
-                onChange={(value) => setQuality(value as QualityKey)}
+                onChange={(value) => changeDefaultQuality(value as QualityKey)}
               />}
               <OptionSelect label={t.format} value={format} options={mode === "video" ? ["MP4", "WebM", "MKV"] : ["MP3", "M4A", "Opus"]}
                 onChange={(value) => { if (mode === "video") setVideoFormat(value); else setAudioFormat(value); }} />
@@ -388,7 +455,7 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                 return (
                   <Button key={status} variant="ghost" size="sm" aria-pressed={activeFilter === status}
                     disabled={disabled}
-                    onClick={() => setFilter(status)}
+                    onClick={() => { setFilter(status); setSelectedIds(new Set()); }}
                     className="rounded-lg px-2 text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground">
                     {t[status]}
                     <span className="rounded-full bg-muted px-1.5 text-xs tabular-nums">{count}</span>
@@ -402,14 +469,37 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
             {visibleTasks.length === 0 && (
               <p className="grid min-h-36 place-items-center text-sm text-muted-foreground">{t.empty}</p>
             )}
-            <ul className={visibleTasks.length ? "grid gap-2" : "hidden"}>
-              {queue.map((task) => {
+            {selectionMode && visibleTasks.length > 0 && (
+              <div className="mb-2 flex items-center justify-between gap-2 px-2 text-sm">
+                <label className="flex min-h-7 items-center gap-2">
+                  <input type="checkbox" className="size-4 accent-primary" checked={allSelected}
+                    ref={(input) => { if (input) input.indeterminate = selectedCount > 0 && !allSelected; }}
+                    disabled={selectableTasks.length === 0}
+                    onChange={(event) => toggleSelection(selectableTasks.map(({ id }) => id), event.target.checked)} />
+                  {labels.selectAll}
+                </label>
+                <Button type="button" variant="destructive" size="sm" disabled={selectedCount === 0}
+                  onClick={() => removeTasks(selectableTasks.filter(({ id }) => selectedIds.has(id)).map(({ id }) => id))}>
+                  <Trash2 aria-hidden="true" />{labels.deleteSelected}{selectedCount > 0 && ` (${selectedCount})`}
+                </Button>
+              </div>
+            )}
+            <ul className="grid gap-2">
+              {visibleTasks.map((task) => {
                 const status = task.status ?? "waiting";
                 const host = siteBadge(task.host);
-                const resolution = task.outputHeight ? `${task.outputHeight}p` : effectiveQuality(task.quality, task.heights);
+                const resolution = status === "completed"
+                  ? completedResolution(task.outputHeight)
+                  : task.heights?.length ? effectiveQuality(task.quality, task.heights, task.selectedHeight) : undefined;
+                const canChooseResolution = canChangeResolution(task) && Boolean(task.heights?.length);
                 return (
-                  <li key={task.id} hidden={activeFilter !== "all" && activeFilter !== status}
-                    className={`${activeFilter === "all" || activeFilter === status ? "flex" : "hidden"} min-w-0 items-center gap-3 rounded-xl border bg-card p-2.5`}>
+                  <li key={task.id} className="flex min-w-0 items-center gap-3 rounded-xl border bg-card p-2.5">
+                    {selectionMode && (
+                      <input type="checkbox" className="size-4 shrink-0 accent-primary disabled:opacity-50"
+                        aria-label={`${labels.selectTask} · ${task.title ?? task.url}`}
+                        checked={canRemoveTask(task) && selectedIds.has(task.id)} disabled={!canRemoveTask(task)}
+                        onChange={(event) => toggleSelection([task.id], event.target.checked)} />
+                    )}
                     <TaskThumbnail task={task} />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium" title={task.title ?? task.url}>{task.title ?? task.url}</p>
@@ -419,12 +509,38 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                         <span className={`rounded px-1.5 py-0.5 tabular-nums ${statusColors[status]}`}>
                           {t[status]}{status === "running" ? ` ${task.progress ?? 0}%` : ""}
                         </span>
-                        {resolution && <span className={queueBadgeClass}>{resolution === "best" ? t.qualityOptions.best : resolution}</span>}
+                        {canChooseResolution && resolution ? (
+                          <Select value={resolution} onValueChange={(value) => {
+                            if (!value) return;
+                            const selectedHeight = Number(value.slice(0, -1));
+                            setQueue((current) => current.map((item) => {
+                              if (item.id !== task.id || item.submitted || !item.heights?.includes(selectedHeight)
+                                || (item.status && item.status !== "waiting" && item.status !== "failed")) return item;
+                              return { ...item, selectedHeight };
+                            }));
+                          }}>
+                            <SelectTrigger aria-label={`${t.quality} · ${task.title ?? task.url}`} className="h-6 min-w-16 rounded-md px-1.5 text-xs tabular-nums">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {task.heights?.map((height) => <SelectItem key={height} value={`${height}p`}>{height}p</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        ) : resolution && <span className={queueBadgeClass}>{resolution}</span>}
+                        {isTauri() && task.quality && !resolution && canRemoveTask(task) && (status === "waiting" || status === "failed") && (
+                          task.previewResolved ? (
+                            <Button type="button" variant="ghost" size="xs" className="rounded-md px-1.5"
+                              title={task.previewNeedsAuth ? labels.qualityNeedsAuth : labels.qualityUnavailable}
+                              onClick={() => task.previewNeedsAuth ? setSettingsOpen(true) : retryQuality(task.id)}>
+                              {task.previewNeedsAuth ? labels.qualityNeedsAuth : labels.retryQuality}
+                            </Button>
+                          ) : <span role="status">{labels.checkingQuality}</span>
+                        )}
                         <span className={queueBadgeClass}>{task.format}</span>
                       </div>
                       {folderError === task.id && <p role="alert" className="mt-2 text-xs text-destructive">{labels.folderError}</p>}
                       {task.status === "failed" && <p className="mt-2 text-xs text-destructive">
-                        {task.error && Object.prototype.hasOwnProperty.call(errors, task.error) ? errors[task.error as keyof typeof errors] : errors.download_failed}
+                        {downloadError(task.error ?? "download_failed")}
                       </p>}
                     </div>
                     {status === "completed" && task.outputPath && isTauri() && (
@@ -433,12 +549,12 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                         <FolderOpen aria-hidden="true" />
                       </Button>
                     )}
-                    {status === "waiting" && (
-                      <Button type="button" variant="ghost" size="icon-sm" title={labels.remove} aria-label={labels.remove}
-                        disabled={task.submitted}
-                        onClick={() => setQueue((current) => current.filter((item) =>
-                          item.id !== task.id || item.submitted || (item.status ?? "waiting") !== "waiting"))}>
-                        <Trash2 aria-hidden="true" />
+                    {canRemoveTask(task) && (
+                      <Button type="button" variant="ghost" size="icon-sm"
+                        title={status === "completed" ? labels.close : labels.remove}
+                        aria-label={status === "completed" ? labels.close : labels.remove}
+                        onClick={() => removeTasks([task.id])}>
+                        {status === "completed" ? <X aria-hidden="true" /> : <Trash2 aria-hidden="true" />}
                       </Button>
                     )}
                   </li>
@@ -451,12 +567,17 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
       <footer className="shrink-0 border-t bg-background">
         <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-2 px-4 py-3 sm:px-6">
           <Button disabled={!isTauri() || downloading || !runnable} title={!isTauri() ? t.unavailable : undefined}
-            onClick={() => { setFilter("all"); void onStartDownloads(); }} className="h-11 flex-1 basis-36 rounded-xl bg-blue-700 text-white dark:bg-blue-600 disabled:opacity-60">
+            onClick={() => { setFilter("all"); setSelectionMode(false); setSelectedIds(new Set()); void onStartDownloads(); }} className="h-11 flex-1 basis-36 rounded-xl bg-blue-700 text-white dark:bg-blue-600 disabled:opacity-60">
             <Play aria-hidden="true" />{downloading ? t.running : t.start}<span className="ml-1 rounded-full bg-white/20 px-2 text-xs tabular-nums">{runnable}</span>
           </Button>
-          <Button variant="outline" className="h-11 rounded-xl" disabled title={t.unavailable}><Clock3 aria-hidden="true" />{t.schedule}</Button>
-          <Button variant="outline" className="size-11 rounded-xl" aria-label={t.clear} title={t.clear} disabled={!queue.length || downloading}
-            onClick={() => { setQueue([]); setFolderError(undefined); }}><Trash2 aria-hidden="true" /></Button>
+          <Button type="button" variant={selectionMode ? "secondary" : "outline"} className="h-11 rounded-xl"
+            aria-pressed={selectionMode} disabled={!queue.length && !selectionMode} onClick={toggleSelectionMode}>
+            <ListChecks aria-hidden="true" />{selectionMode ? labels.exitSelection : labels.select}
+          </Button>
+          <Button type="button" variant="outline" className="size-11 shrink-0 rounded-xl"
+            aria-label={labels.settings} title={labels.settings} onClick={() => setSettingsOpen(true)}>
+            <Settings2 aria-hidden="true" />
+          </Button>
         </div>
       </footer>
     </main>

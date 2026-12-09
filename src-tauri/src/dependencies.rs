@@ -139,40 +139,52 @@ struct Asset {
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub(crate) enum InstallProgress {
     Downloading { percent: u8 },
+    DownloadingUnknown,
     Verifying,
     Extracting,
 }
 
-async fn install(
-    dir: PathBuf,
-    progress: IpcChannel<InstallProgress>,
-    proxy: super::ProxySettings,
-) -> Result<YtdlpStatus, String> {
-    const MAX_SIZE: u64 = 100 * 1024 * 1024;
-    let name = asset_name()?;
-    let builder = reqwest::Client::builder()
-        .user_agent("QT-Hook")
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .https_only(true);
-    let client = super::network::apply_proxy(builder, proxy)
-        .map_err(|_| "Invalid yt-dlp download proxy")?
-        .build()
-        .map_err(disk_error)?;
-    let metadata = client
-        .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+const MAX_SIZE: u64 = 100 * 1024 * 1024;
+const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases";
+
+struct StableRelease {
+    tag: String,
+    digest: String,
+    size: Option<u64>,
+}
+
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 32
+        && tag
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn release_request(
+    request: reqwest::RequestBuilder,
+    stage: &str,
+) -> Result<reqwest::Response, String> {
+    request
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(disk_error)?;
+        .map_err(|error| format!("{stage}: {}", error.without_url()))
+}
+
+async fn api_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
+    let metadata = release_request(
+        client.get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"),
+        "GitHub release API",
+    )
+    .await?;
     let release: Release =
         serde_json::from_slice(&metadata.bytes().await.map_err(disk_error)?).map_err(disk_error)?;
-    let tag = release.tag_name;
-    if tag.is_empty()
-        || tag.len() > 32
-        || !tag.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || !tag.as_bytes()[0].is_ascii_digit()
-    {
+    if !valid_tag(&release.tag_name) {
         return Err("Invalid yt-dlp release tag".into());
     }
     let asset = release
@@ -184,31 +196,125 @@ async fn install(
         .digest
         .as_deref()
         .and_then(|digest| digest.strip_prefix("sha256:"))
-        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|digest| valid_digest(digest))
         .ok_or("Missing valid SHA-256 digest")?;
-    let expected_size = asset.size;
-    let mut response = client
-        .get(format!(
-            "https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/{name}"
-        ))
-        .send()
+    Ok(StableRelease {
+        tag: release.tag_name,
+        digest: digest.to_owned(),
+        size: Some(asset.size),
+    })
+}
+
+async fn page_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
+    let latest = release_request(
+        client.get(format!("{RELEASES}/latest")),
+        "GitHub release page",
+    )
+    .await?;
+    // Pin both the checksum and the binary to the resolved tag in case latest changes.
+    let tag = latest
+        .url()
+        .as_str()
+        .strip_prefix(&format!("{RELEASES}/tag/"))
+        .filter(|tag| valid_tag(tag))
+        .ok_or("Invalid GitHub release page redirect")?
+        .to_owned();
+    let mut response = release_request(
+        client.get(format!("{RELEASES}/download/{tag}/SHA2-256SUMS")),
+        "GitHub release checksums",
+    )
+    .await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(disk_error)?;
-    let mut data = Vec::with_capacity(asset.size as usize);
+        .map_err(|error| format!("GitHub release checksums: {}", error.without_url()))?
+    {
+        if bytes.len() + chunk.len() > 64 * 1024 {
+            return Err("GitHub release checksum file is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(disk_error)?;
+    let digest = text
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let digest = fields.next()?;
+            let file = fields.next()?;
+            let file = file.strip_prefix('*').unwrap_or(file);
+            (file == name && fields.next().is_none() && valid_digest(digest)).then_some(digest)
+        })
+        .ok_or("GitHub release has no valid checksum for this yt-dlp asset")?;
+    Ok(StableRelease {
+        tag,
+        digest: digest.to_owned(),
+        size: None,
+    })
+}
+
+fn release_client(proxy: super::ProxySettings) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
+        .user_agent("QT-Hook")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .https_only(true);
+    super::network::apply_proxy(builder, proxy)
+        .map_err(|_| "Invalid yt-dlp download proxy")?
+        .build()
+        .map_err(disk_error)
+}
+
+async fn latest_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
+    match api_release(client, name).await {
+        Ok(release) => Ok(release),
+        Err(api_error) => page_release(client, name)
+            .await
+            .map_err(|page_error| format!("{api_error} · {page_error}")),
+    }
+}
+
+async fn install(
+    dir: PathBuf,
+    progress: IpcChannel<InstallProgress>,
+    proxy: super::ProxySettings,
+) -> Result<YtdlpStatus, String> {
+    let name = asset_name()?;
+    let client = release_client(proxy)?;
+    let release = latest_release(&client, name).await?;
+    let _ = progress.send(InstallProgress::DownloadingUnknown);
+    let tag = release.tag;
+    let mut response = release_request(
+        client.get(format!("{RELEASES}/download/{tag}/{name}")),
+        "GitHub yt-dlp download",
+    )
+    .await?;
+    let expected_size = release.size.or(response.content_length());
+    if expected_size.is_some_and(|size| !(1..=MAX_SIZE).contains(&size)) {
+        return Err("Unexpected yt-dlp download size".into());
+    }
+    let mut data = Vec::with_capacity(expected_size.unwrap_or_default() as usize);
     let mut hash = Sha256::new();
     let mut percent = 0;
-    let _ = progress.send(InstallProgress::Downloading { percent });
-    while let Some(chunk) = response.chunk().await.map_err(disk_error)? {
-        if data.len() + chunk.len() > asset.size as usize {
+    if expected_size.is_some() {
+        let _ = progress.send(InstallProgress::Downloading { percent });
+    }
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("GitHub yt-dlp download: {}", error.without_url()))?
+    {
+        if (data.len() + chunk.len()) as u64 > expected_size.unwrap_or(MAX_SIZE) {
             return Err("Unexpected yt-dlp download size".into());
         }
         hash.update(&chunk);
         data.extend_from_slice(&chunk);
-        let next = (data.len() as u64 * 100 / expected_size) as u8;
-        if next != percent {
-            percent = next;
-            let _ = progress.send(InstallProgress::Downloading { percent });
+        if let Some(size) = expected_size {
+            let next = (data.len() as u64 * 100 / size) as u8;
+            if next != percent {
+                percent = next;
+                let _ = progress.send(InstallProgress::Downloading { percent });
+            }
         }
     }
     let _ = progress.send(InstallProgress::Verifying);
@@ -217,7 +323,10 @@ async fn install(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    if data.len() != expected_size as usize || !actual.eq_ignore_ascii_case(digest) {
+    if expected_size.is_some_and(|size| data.len() as u64 != size) {
+        return Err("Unexpected yt-dlp download size".into());
+    }
+    if !actual.eq_ignore_ascii_case(&release.digest) {
         return Err("yt-dlp SHA-256 verification failed".into());
     }
     tauri::async_runtime::spawn_blocking(move || commit_stable(&dir, &data, &tag))
@@ -255,6 +364,18 @@ pub(crate) async fn get_ytdlp_status(window: WebviewWindow) -> Result<YtdlpStatu
     tauri::async_runtime::spawn_blocking(move || status(&dir))
         .await
         .map_err(disk_error)
+}
+
+#[tauri::command]
+pub(crate) async fn check_ytdlp_stable_update(
+    window: WebviewWindow,
+    state: tauri::State<'_, super::DesktopState>,
+) -> Result<String, String> {
+    super::require_main(&window)?;
+    let proxy = state.settings.lock().map_err(disk_error)?.proxy.clone();
+    let name = asset_name()?;
+    let client = release_client(proxy)?;
+    Ok(latest_release(&client, name).await?.tag)
 }
 
 #[tauri::command]
@@ -297,6 +418,20 @@ pub(crate) async fn set_ytdlp_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "downloads the official yt-dlp release from GitHub"]
+    fn live_install_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = IpcChannel::new(|_| Ok(()));
+        let status = tauri::async_runtime::block_on(install(
+            dir.path().to_owned(),
+            progress,
+            super::super::ProxySettings::Auto,
+        ))
+        .unwrap();
+        assert!(matches!(status.stable, BundledYtdlpStatus::Ready { .. }));
+    }
 
     #[test]
     fn channel_defaults_to_bundled_and_persists_changes() {
@@ -392,7 +527,10 @@ pub(crate) struct DependencySourceStatus {
     managed: Option<SystemBinary>,
 }
 
-fn version_line(path: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn probe_output_line(
+    path: &Path,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Option<String> {
     use std::io::{Read, Seek};
     use std::time::Instant;
 
@@ -435,15 +573,15 @@ fn version_line(path: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub(super) fn probe_ffprobe(path: &Path) -> Option<()> {
-    version_line(path, &["-version"])?
+    probe_output_line(path, ["-version"])?
         .starts_with("ffprobe version ")
         .then_some(())
 }
 
 pub(super) fn system_version(path: &Path, dependency: Dependency) -> Option<String> {
     let output = match dependency {
-        Dependency::Ytdlp => version_line(path, &["--ignore-config", "--version"]),
-        Dependency::Ffmpeg => version_line(path, &["-version"]),
+        Dependency::Ytdlp => probe_output_line(path, ["--ignore-config", "--version"]),
+        Dependency::Ffmpeg => probe_output_line(path, ["-version"]),
     }?;
     let first = output.as_str();
     let version = match dependency {

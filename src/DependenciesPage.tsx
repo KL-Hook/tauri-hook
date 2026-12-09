@@ -1,18 +1,18 @@
 import { Channel as IpcChannel, invoke, isTauri } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Film, Terminal } from "lucide-react";
+import { Film, RefreshCw, Terminal } from "lucide-react";
 import type { LanguageCode } from "@/lib/i18n";
 
 const messages = {
-  en: { engine: "Video download engine", media: "Processes and merges media files", pending: "Not checked", checking: "Checking…", missing: "Not bundled", unavailable: "Unavailable", install: "Download and switch", update: "Update", select: "Use", selected: "Selected", busy: "Working…", downloading: "Downloading stable release", verifying: "Verifying download…", retry: "Retry", error: "yt-dlp operation failed", notInstalled: "Not installed", versions: ["Bundled", "Stable"] },
-  "zh-Hans": { engine: "视频下载引擎", media: "用于处理和合并媒体文件", pending: "未检测", checking: "检测中…", missing: "未随包附带", unavailable: "不可用", install: "下载并切换", update: "更新", select: "使用", selected: "已选择", busy: "处理中…", downloading: "正在下载稳定版", verifying: "正在校验下载文件…", retry: "重试", error: "yt-dlp 操作失败", notInstalled: "未安装", versions: ["内置版", "稳定版"] },
-  "zh-Hant": { engine: "影片下載引擎", media: "用於處理和合併媒體檔案", pending: "未偵測", checking: "偵測中…", missing: "未隨套件附帶", unavailable: "無法使用", install: "下載並切換", update: "更新", select: "使用", selected: "已選擇", busy: "處理中…", downloading: "正在下載穩定版", verifying: "正在驗證下載檔案…", retry: "重試", error: "yt-dlp 操作失敗", notInstalled: "未安裝", versions: ["內建版", "穩定版"] },
+  en: { engine: "Video download engine", media: "Processes and merges media files", pending: "Not checked", checking: "Checking…", missing: "Not bundled", unavailable: "Unavailable", install: "Download and switch", update: "Update", select: "Use", selected: "In use", checkUpdate: "Check for updates", latest: "Up to date", updateAvailable: "Available", checkFailed: "Could not check for updates", busy: "Working…", downloading: "Downloading stable release", verifying: "Verifying download…", retry: "Retry", error: "yt-dlp operation failed", notInstalled: "Not installed", versions: ["Bundled", "Stable"] },
+  "zh-Hans": { engine: "视频下载引擎", media: "用于处理和合并媒体文件", pending: "未检测", checking: "检测中…", missing: "未随包附带", unavailable: "不可用", install: "下载并切换", update: "更新", select: "使用", selected: "使用中", checkUpdate: "检测更新", latest: "已是最新版", updateAvailable: "可更新至", checkFailed: "检测更新失败", busy: "处理中…", downloading: "正在下载稳定版", verifying: "正在校验下载文件…", retry: "重试", error: "yt-dlp 操作失败", notInstalled: "未安装", versions: ["内置版", "稳定版"] },
+  "zh-Hant": { engine: "影片下載引擎", media: "用於處理和合併媒體檔案", pending: "未偵測", checking: "偵測中…", missing: "未隨套件附帶", unavailable: "無法使用", install: "下載並切換", update: "更新", select: "使用", selected: "使用中", checkUpdate: "檢查更新", latest: "已是最新版", updateAvailable: "可更新至", checkFailed: "檢查更新失敗", busy: "處理中…", downloading: "正在下載穩定版", verifying: "正在驗證下載檔案…", retry: "重試", error: "yt-dlp 操作失敗", notInstalled: "未安裝", versions: ["內建版", "穩定版"] },
 };
 
 type BundledStatus = { status: "checking" | "missing" | "unavailable" } | { status: "ready"; version: string };
 
-type InstallProgress = { phase: "downloading"; percent: number } | { phase: "verifying" | "extracting" };
+type InstallProgress = { phase: "downloading"; percent: number } | { phase: "downloading_unknown" | "verifying" | "extracting" };
 
 type Channel = "bundled" | "stable";
 type YtdlpStatus = Record<Channel, BundledStatus> & { selected: Channel };
@@ -32,9 +32,9 @@ const ffmpegMessages = {
 };
 
 const systemMessages = {
-  en: { refresh: "Recheck", name: "System", use: "Use", disable: "Off", missing: "Not found", unavailable: "Unavailable", failed: "Could not check or switch the source" },
-  "zh-Hans": { refresh: "重检", name: "系统版", use: "使用", disable: "关闭", missing: "未找到", unavailable: "不可用", failed: "检测或切换来源失败" },
-  "zh-Hant": { refresh: "重查", name: "系統版", use: "使用", disable: "關閉", missing: "找不到", unavailable: "無法使用", failed: "偵測或切換來源失敗" },
+  en: { refresh: "Refresh dependency status", name: "System", use: "Use", disable: "Off", missing: "Not found", unavailable: "Unavailable", failed: "Could not check or switch the source" },
+  "zh-Hans": { refresh: "刷新依赖状态", name: "系统版", use: "使用", disable: "关闭", missing: "未找到", unavailable: "不可用", failed: "检测或切换来源失败" },
+  "zh-Hant": { refresh: "重新整理依賴狀態", name: "系統版", use: "使用", disable: "關閉", missing: "找不到", unavailable: "無法使用", failed: "偵測或切換來源失敗" },
 };
 
 export function DependenciesPage({ language, active }: { language: LanguageCode; active: boolean }) {
@@ -82,53 +82,90 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
   }
 
   const [snapshot, setSnapshot] = useState<YtdlpStatus>();
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<Channel>();
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [latestVersion, setLatestVersion] = useState<string>();
+  const [updateError, setUpdateError] = useState<string>();
+  const [refreshing, setRefreshing] = useState<Dependency>();
   const [progress, setProgress] = useState<InstallProgress>();
   const [installFailed, setInstallFailed] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<string>();
   useEffect(() => {
     if (!native) return;
     let active = true;
     void invoke<YtdlpStatus>("get_ytdlp_status").then((status) => {
       if (active) setSnapshot(status);
-    }).catch(() => {
-      if (active) setError(true);
+    }).catch((reason: unknown) => {
+      if (active) setError(typeof reason === "string" ? reason : "");
     });
     return () => { active = false; };
   }, [native]);
 
+  async function refreshDependency(dependency: Dependency) {
+    setRefreshing(dependency);
+    const refresh = refreshSource(dependency);
+    try {
+      if (dependency === "ytdlp") {
+        setError(undefined);
+        setSnapshot(await invoke<YtdlpStatus>("get_ytdlp_status"));
+      }
+    } catch (reason) {
+      setError(typeof reason === "string" ? reason : "");
+    } finally {
+      await refresh;
+      setRefreshing(undefined);
+    }
+  }
+
+  async function checkUpdate() {
+    setCheckingUpdate(true);
+    setUpdateError(undefined);
+    setLatestVersion(undefined);
+    try {
+      setLatestVersion(await invoke<string>("check_ytdlp_stable_update"));
+    } catch (reason) {
+      setUpdateError(typeof reason === "string" ? reason : "");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
   async function run(command: "install_ytdlp_stable" | "set_ytdlp_channel", selected?: Channel) {
-    setBusy(true);
-    setError(false);
+    setOperation(selected ?? "stable");
+    setError(undefined);
     try {
       if (command === "install_ytdlp_stable") {
         setInstallFailed(false);
         const channel = new IpcChannel<InstallProgress>(setProgress);
         try {
-          setSnapshot(await invoke<YtdlpStatus>(command, { progress: channel }));
+          const status = await invoke<YtdlpStatus>(command, { progress: channel });
+          setSnapshot(status);
+          if (status.stable.status === "ready") {
+            setLatestVersion(status.stable.version);
+            setUpdateError(undefined);
+          }
         } finally {
           channel.onmessage = () => {};
         }
       } else {
         setSnapshot(await invoke<YtdlpStatus>(command, { selected }));
       }
-      if (sources.ytdlp?.source === "system") {
+      if (sources.ytdlp?.source !== "managed") {
         const status = await invoke<SystemStatus>("set_dependency_source", { dependency: "ytdlp", source: "managed" });
         setSources((previous) => ({ ...previous, ytdlp: status }));
       }
     } catch (error) {
-      console.error("yt-dlp operation failed", error);
       if (command === "install_ytdlp_stable") setInstallFailed(true);
-      setError(true);
+      setError(typeof error === "string" ? error : "");
     } finally {
       setProgress(undefined);
-      setBusy(false);
+      setOperation(undefined);
     }
   }
 
   function label(channel: Channel) {
     const status = snapshot?.[channel];
-    if (!status) return !native ? t.pending : error ? t.unavailable : t.checking;
+    if (!status) return !native ? t.pending : error !== undefined ? t.unavailable : t.checking;
     if (status.status === "ready") return status.version;
     if (channel === "stable" && status.status === "missing") return t.notInstalled;
     return t[status.status];
@@ -151,18 +188,28 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
   }
 
   function progressRow(progress: InstallProgress | undefined, downloading: string) {
-    if (progress?.phase === "downloading") {
-      return <li className="space-y-1 px-2 text-sm text-muted-foreground">
-        <div className="flex justify-between gap-2"><span>{downloading}</span><span>{progress.percent}%</span></div>
-        <progress aria-label={downloading} value={progress.percent} max={100} className="block h-2 w-full accent-primary" />
-      </li>;
+    if (progress?.phase === "downloading" || progress?.phase === "downloading_unknown") {
+      const percent = progress.phase === "downloading" ? progress.percent : undefined;
+      return <div className="space-y-1 text-xs text-muted-foreground">
+        <div className="flex justify-between gap-2">
+          <span>{downloading}</span>
+          {percent !== undefined && <span className="tabular-nums">{percent}%</span>}
+        </div>
+        <progress aria-label={downloading} value={percent} max={100} className="block h-2 w-full accent-primary" />
+      </div>;
     }
-    return <li role="status" className="px-2 text-sm text-muted-foreground">
+    return <div role="status" className="text-xs text-muted-foreground">
       {progress?.phase === "extracting" ? ff.extracting : progress?.phase === "verifying" ? t.verifying : t.busy}
-    </li>;
+    </div>;
   }
 
-  const locked = busy || sourceBusy || ffmpegBusy;
+  const locked = Boolean(operation || checkingUpdate || refreshing || sourceBusy || ffmpegBusy);
+  const stable = snapshot?.stable;
+  const upToDate = stable?.status === "ready" && stable.version === latestVersion;
+  const rowClass = "grid gap-2 px-2 py-3";
+  const rowHeaderClass = "flex min-h-7 flex-wrap items-center justify-between gap-x-4 gap-y-2";
+  const actionsClass = "ml-auto flex flex-wrap items-center justify-end gap-2";
+  const inUse = <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-foreground">{t.selected}</span>;
   const dependencies = [
     { id: "ytdlp", name: "yt-dlp", description: t.engine, icon: Terminal, color: "bg-orange-600" },
     { id: "ffmpeg", name: "FFmpeg", description: t.media, icon: Film, color: "bg-emerald-700" },
@@ -194,70 +241,117 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
                 </div>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  className="ml-auto self-start text-muted-foreground"
+                  aria-label={sys.refresh}
+                  title={sys.refresh}
+                  disabled={!native || locked}
+                  onClick={() => void refreshDependency(id)}
+                >
+                  <RefreshCw aria-hidden="true" className={refreshing === id ? "motion-safe:animate-spin" : undefined} />
+                </Button>
               </header>
-              <ul className="grid gap-1 py-2">
+              <ul className="divide-y divide-border/70">
                 {id === "ytdlp" && (["bundled", "stable"] as const).map((channel, index) => {
                   const ready = snapshot?.[channel].status === "ready";
-                  const selected = !selectedSystem && (snapshot?.selected ?? "bundled") === channel;
+                  const selected = ready && !selectedSystem && snapshot?.selected === channel;
                   return (
-                    <li key={channel} className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-2 text-sm">
-                      <span className="font-medium">{t.versions[index]}</span>
-                      <span className="text-xs text-muted-foreground">{label(channel)}</span>
-                      {selected && <span className="text-xs text-muted-foreground">{t.selected}</span>}
-                      <div className="ml-auto flex flex-wrap gap-2">
-                        {ready && !selected && (
-                          <Button size="sm" variant="outline" disabled={locked} onClick={() => void run("set_ytdlp_channel", channel)}>{t.select}</Button>
-                        )}
-                        {channel === "stable" && native && (
-                          <Button size="sm" disabled={locked || (!snapshot && !error)} onClick={() => void run("install_ytdlp_stable")}>
-                            {installFailed ? t.retry : ready ? t.update : t.install}
-                          </Button>
-                        )}
+                    <li key={channel} className={rowClass}>
+                      <div className={rowHeaderClass}>
+                        <div className="flex flex-wrap items-center gap-2 text-sm">
+                          <span className="font-medium">{t.versions[index]}</span>
+                          <span className="text-xs tabular-nums text-muted-foreground">{label(channel)}</span>
+                          {selected && inUse}
+                        </div>
+                        <div className={actionsClass}>
+                          {ready && !selected && (
+                            <Button size="sm" variant="outline" disabled={locked} onClick={() => void run("set_ytdlp_channel", channel)}>{t.select}</Button>
+                          )}
+                          {channel === "stable" && native && (
+                            <>
+                              {ready && (
+                                <Button size="sm" variant="ghost" disabled={locked} onClick={() => void checkUpdate()}>
+                                  {checkingUpdate ? t.checking : t.checkUpdate}
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                variant={upToDate ? "secondary" : "default"}
+                                disabled={locked || upToDate || (ready && !latestVersion) || (!snapshot && error === undefined)}
+                                onClick={() => void run("install_ytdlp_stable")}
+                              >
+                                {upToDate ? t.update : installFailed ? t.retry : ready ? t.update : t.install}
+                              </Button>
+                            </>
+                          )}
+                        </div>
                       </div>
+                      {channel === "stable" && ready && latestVersion && (
+                        <div role="status" className="text-xs tabular-nums text-muted-foreground">
+                          {upToDate ? t.latest : `${t.updateAvailable} ${latestVersion}`}
+                        </div>
+                      )}
+                      {channel === "stable" && updateError !== undefined && (
+                        <div role="alert" className="break-words text-xs text-destructive">
+                          {t.checkFailed}{updateError && ` · ${updateError}`}
+                        </div>
+                      )}
+                      {operation === channel && (channel === "stable" ? progressRow(progress, t.downloading) : (
+                        <div role="status" className="text-xs text-muted-foreground">{t.busy}</div>
+                      ))}
                     </li>
                   );
                 })}
                 {id === "ffmpeg" && (
-                  <li className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-2 text-sm">
-                    <span className="font-medium">{ff.managed}</span>
-                    <span className="text-xs text-muted-foreground">{managedLabel}</span>
-                    {managed?.status === "ready" && !selectedSystem && <span className="text-xs text-muted-foreground">{t.selected}</span>}
-                    <div className="ml-auto flex flex-wrap gap-2">
-                      {managed?.status === "ready" && current?.source === "system" ? (
-                        <Button size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "managed")}>{t.select}</Button>
-                      ) : (
-                        <Button size="sm" disabled={!native || locked || (!current && !sourceError[id])} onClick={() => void installFfmpeg()}>
-                          {ffmpegError ? t.retry : managed?.status === "ready" ? t.update : t.install}
-                        </Button>
-                      )}
+                  <li className={rowClass}>
+                    <div className={rowHeaderClass}>
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-medium">{ff.managed}</span>
+                        <span className="text-xs tabular-nums text-muted-foreground">{managedLabel}</span>
+                        {managed?.status === "ready" && !selectedSystem && inUse}
+                      </div>
+                      <div className={actionsClass}>
+                        {managed?.status === "ready" && current?.source === "system" ? (
+                          <Button size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "managed")}>{t.select}</Button>
+                        ) : (
+                          <Button size="sm" disabled={!native || locked || (!current && !sourceError[id])} onClick={() => void installFfmpeg()}>
+                            {ffmpegError ? t.retry : managed?.status === "ready" ? t.update : t.install}
+                          </Button>
+                        )}
+                      </div>
                     </div>
+                    {ffmpegBusy && progressRow(ffmpegProgress, ff.downloading)}
+                    {ffmpegError && (
+                      <div role="alert" className="break-words text-xs text-destructive">
+                        {ff.error} · {ffmpegError}
+                        {ffmpegError.startsWith("GitHub") && <p className="mt-1 text-muted-foreground">{ff.networkHint}</p>}
+                      </div>
+                    )}
                   </li>
                 )}
-                <li className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-2 text-sm">
-                  <span className="font-medium">{sys.name}</span>
-                  <span className="text-xs text-muted-foreground">{systemLabel}</span>
-                  {selectedSystem && <span className="text-xs text-muted-foreground">{t.selected}</span>}
-                  <div className="ml-auto flex gap-1">
-                    {system?.status === "ready" && current?.source !== "system" && (
-                      <Button size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "system")}>{sys.use}</Button>
+                <li className={rowClass}>
+                  <div className={rowHeaderClass}>
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <span className="font-medium">{sys.name}</span>
+                      <span className="text-xs tabular-nums text-muted-foreground">{systemLabel}</span>
+                      {selectedSystem && system?.status === "ready" && inUse}
+                    </div>
+                    {system?.status === "ready" && current?.source !== "system" && !selectedSystem && (
+                      <Button className="ml-auto" size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "system")}>{sys.use}</Button>
                     )}
-                    <Button size="sm" variant="ghost" disabled={!native || locked} onClick={() => void refreshSource(id)}>{sys.refresh}</Button>
                   </div>
-                  {system?.status === "ready" && <p className="w-full break-all text-xs text-muted-foreground">{system.path}</p>}
+                  {system?.status === "ready" && <p className="break-all text-xs text-muted-foreground">{system.path}</p>}
+                  {sourceError[id] && <p role="alert" className="text-xs text-destructive">{sys.failed}</p>}
                 </li>
-                {sourceError[id] && <li role="alert" className="px-2 text-sm text-destructive">{sys.failed}</li>}
-                {id === "ytdlp" && busy && progressRow(progress, t.downloading)}
-                {id === "ytdlp" && error && <li role="alert" className="px-2 text-sm text-destructive">{t.error}</li>}
-                {id === "ffmpeg" && ffmpegBusy && progressRow(ffmpegProgress, ff.downloading)}
-                {id === "ffmpeg" && ffmpegError && (
-                  <li role="alert" className="break-words px-2 text-sm text-destructive">
-                    {ff.error} · {ffmpegError}
-                    {ffmpegError.startsWith("GitHub") && <p className="mt-1 text-muted-foreground">{ff.networkHint}</p>}
+                {id === "ytdlp" && error !== undefined && (
+                  <li role="alert" className="break-words p-2 text-xs text-destructive">
+                    {t.error}{error && ` · ${error}`}
                   </li>
                 )}
               </ul>
-              {id === "ffmpeg" && <footer className="px-2 pt-3 text-xs text-muted-foreground">ffmpeg.org</footer>}
-          </section>
+            </section>
           );
         })}
       </div>

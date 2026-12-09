@@ -12,8 +12,6 @@ use tauri_plugin_dialog::DialogExt;
 use tempfile::NamedTempFile;
 
 const SETTINGS_FILE: &str = "download-auth.json";
-const MAX_RULES: usize = 100;
-const MAX_RULE_LENGTH: usize = 512;
 const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
 
 // The frontend may save the currently configured path or one returned by the native picker.
@@ -65,7 +63,6 @@ pub(crate) struct DownloadAuthSettings {
     browser: Option<Browser>,
     profile: Option<String>,
     cookie_file: Option<PathBuf>,
-    skip_sites: Vec<String>,
 }
 
 impl DownloadAuthSettings {
@@ -100,146 +97,15 @@ impl DownloadAuthSettings {
             }
         }
 
-        if self.skip_sites.len() > MAX_RULES {
-            return Err("download_auth_too_many_sites");
-        }
-        let mut canonical_rules = Vec::with_capacity(self.skip_sites.len());
-        for rule in &self.skip_sites {
-            let rule = SiteRule::parse(rule)?;
-            let pattern = format!("{}{}", rule.host, rule.path);
-            if !canonical_rules.contains(&pattern) {
-                canonical_rules.push(pattern);
-            }
-        }
-        self.skip_sites = canonical_rules;
         Ok(self)
     }
 }
 
 fn validate_profile(profile: &str) -> Result<String, &'static str> {
-    // A profile name must not become a filesystem path or another yt-dlp selector.
-    if profile.len() > 128
-        || matches!(profile, "." | "..")
-        || !profile.chars().all(|character| {
-            character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.')
-        })
-    {
+    if profile.len() > 4096 || profile.contains("::") || profile.chars().any(char::is_control) {
         return Err("download_auth_invalid_profile");
     }
     Ok(profile.to_owned())
-}
-
-struct SiteRule {
-    host: String,
-    path: String,
-    domain: bool,
-}
-
-impl SiteRule {
-    fn parse(value: &str) -> Result<Self, &'static str> {
-        const INVALID: &str = "download_auth_invalid_site";
-        let value = value.trim();
-        if value.is_empty()
-            || value.len() > MAX_RULE_LENGTH
-            || value.contains(['@', '?', '#', '\\', '*'])
-            || value.chars().any(char::is_whitespace)
-            || value.chars().any(char::is_control)
-        {
-            return Err(INVALID);
-        }
-        let (raw_host, raw_path) = value.split_once('/').unwrap_or((value, ""));
-        if raw_host.is_empty()
-            || raw_host.contains('%')
-            || (raw_host.contains(':') && !raw_host.ends_with(']'))
-        {
-            return Err(INVALID);
-        }
-        let url = Url::parse(&format!("https://{value}")).map_err(|_| INVALID)?;
-        let host = url.host_str().ok_or(INVALID)?.trim_end_matches('.');
-        let domain = url.domain().is_some();
-        if domain
-            && (host.len() > 253
-                || host.split('.').any(|label| {
-                    label.is_empty()
-                        || label.len() > 63
-                        || label.starts_with('-')
-                        || label.ends_with('-')
-                        || !label
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                }))
-        {
-            return Err(INVALID);
-        }
-        // A URL parser removes dot segments, including their percent-encoded spellings.
-        // Reject those inputs so a path rule cannot silently broaden into a domain rule.
-        if raw_path.split('/').any(|segment| {
-            let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
-            matches!(decoded.as_str(), "." | "..")
-        }) {
-            return Err(INVALID);
-        }
-        let path = if url.path() == "/" {
-            String::new()
-        } else {
-            normalize_path(url.path())
-        };
-        if host.len() + path.len() > MAX_RULE_LENGTH {
-            return Err(INVALID);
-        }
-        Ok(Self {
-            host: host.to_owned(),
-            path,
-            domain,
-        })
-    }
-
-    fn matches(&self, url: &Url) -> bool {
-        let Some(host) = url.host_str().map(|host| host.trim_end_matches('.')) else {
-            return false;
-        };
-        let host_matches = host == self.host
-            || (self.domain
-                && host
-                    .strip_suffix(self.host.as_str())
-                    .is_some_and(|suffix| suffix.ends_with('.')));
-        if !host_matches || self.path.is_empty() {
-            return host_matches;
-        }
-        normalize_path(url.path())
-            .strip_prefix(&self.path)
-            .is_some_and(|suffix| {
-                suffix.is_empty() || self.path.ends_with('/') || suffix.starts_with('/')
-            })
-    }
-}
-
-fn normalize_path(path: &str) -> String {
-    // URL paths are ASCII. Decode unreserved characters while preserving escaped separators.
-    let mut normalized = String::with_capacity(path.len());
-    let mut remaining = path.as_bytes();
-    while let Some((&byte, rest)) = remaining.split_first() {
-        remaining = rest;
-        if let (b'%', [high, low, tail @ ..]) = (byte, rest)
-            && let (Some(high_digit), Some(low_digit)) = (
-                char::from(*high).to_digit(16),
-                char::from(*low).to_digit(16),
-            )
-        {
-            let decoded = (high_digit * 16 + low_digit) as u8;
-            if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
-                normalized.push(char::from(decoded));
-            } else {
-                normalized.push('%');
-                normalized.push(char::from(high.to_ascii_uppercase()));
-                normalized.push(char::from(low.to_ascii_uppercase()));
-            }
-            remaining = tail;
-        } else {
-            normalized.push(char::from(byte));
-        }
-    }
-    normalized
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, &'static str> {
@@ -286,13 +152,43 @@ struct BrowserProfile {
     label: String,
 }
 
+fn cookie_database(browser: Browser, path: &Path) -> Option<PathBuf> {
+    let names: &[&str] = if browser == Browser::Firefox {
+        &["cookies.sqlite"]
+    } else {
+        &["Network/Cookies", "Cookies"]
+    };
+    names
+        .iter()
+        .map(|name| path.join(name))
+        .find(|file| file.is_file())
+}
+
 fn browser_profiles(browser: Browser, root: &Path) -> Vec<BrowserProfile> {
     let mut profiles = Vec::new();
-    let mut add = |value: &str, label: &str| {
-        if !value.is_empty() && validate_profile(value).is_ok() {
+    let mut add = |path: &Path, label: Option<&str>| {
+        if let Some(value) = path.to_str()
+            && path.is_absolute()
+            && validate_profile(value).is_ok()
+            // yt-dlp expands environment variables in profile paths.
+            && !value.contains('$')
+            && (!cfg!(windows) || !value.contains('%'))
+            && cookie_database(browser, path).is_some()
+            && !profiles
+                .iter()
+                .any(|profile: &BrowserProfile| profile.value == value)
+        {
+            let folder = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(value);
+            let label = match label.filter(|name| !name.is_empty() && *name != folder) {
+                Some(name) => format!("{name} ({folder})"),
+                None => folder.to_owned(),
+            };
             profiles.push(BrowserProfile {
                 value: value.into(),
-                label: label.into(),
+                label,
             });
         }
     };
@@ -305,57 +201,96 @@ fn browser_profiles(browser: Browser, root: &Path) -> Vec<BrowserProfile> {
                     .filter(|section| section.starts_with("Profile"))
                 {
                     let lines = || section.lines().map(str::trim);
-                    if let Some(path) = lines().find_map(|line| line.strip_prefix("Path="))
-                        && let Some(folder) =
-                            Path::new(path).file_name().and_then(|name| name.to_str())
-                    {
-                        let label = lines()
-                            .find_map(|line| line.strip_prefix("Name="))
-                            .unwrap_or(folder);
-                        add(folder, label);
+                    let field = |key| lines().find_map(|line| line.strip_prefix(key));
+                    if let Some(path) = field("Path=") {
+                        let path = Path::new(path);
+                        if field("IsRelative=") != Some("0") || path.is_absolute() {
+                            add(&root.join(path), field("Name="));
+                        }
                     }
                 }
             }
         }
-    } else if browser != Browser::Safari
-        && let Ok(entries) = fs::read_dir(root)
-    {
-        for entry in entries.flatten().take(512) {
-            if let Some(folder) = entry.file_name().to_str()
-                && let Ok(file) = File::open(entry.path().join("Preferences"))
-            {
-                let prefs: serde_json::Value =
-                    serde_json::from_reader(file.take(4 * 1024 * 1024)).unwrap_or_default();
-                add(
-                    folder,
-                    prefs["profile"]["name"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(folder),
-                );
+        for folder in [root.to_path_buf(), root.join("Profiles")] {
+            if let Ok(entries) = fs::read_dir(folder) {
+                for entry in entries.flatten().take(512) {
+                    add(&entry.path(), None);
+                }
+            }
+        }
+    } else if browser != Browser::Safari {
+        let preferences_name = |path: &Path| {
+            let file = File::open(path.join("Preferences")).ok()?;
+            let prefs: serde_json::Value =
+                serde_json::from_reader(file.take(4 * 1024 * 1024)).ok()?;
+            prefs["profile"]["name"].as_str().map(str::to_owned)
+        };
+        if cookie_database(browser, root).is_some() {
+            add(root, preferences_name(root).as_deref());
+        }
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten().take(512) {
+                let path = entry.path();
+                if cookie_database(browser, &path).is_some() {
+                    add(&path, preferences_name(&path).as_deref());
+                }
             }
         }
     }
-    profiles
-        .sort_by(|a, b| (a.value != "Default", &a.value).cmp(&(b.value != "Default", &b.value)));
-    profiles.dedup_by(|a, b| a.value == b.value);
+    profiles.sort_by(|a, b| a.label.cmp(&b.label).then(a.value.cmp(&b.value)));
     profiles
 }
 
+#[cfg(target_os = "linux")]
+fn linux_browser_executable(path: &Path, browser: Browser, snap_installed: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if !path
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    {
+        return false;
+    }
+    if browser != Browser::Firefox || snap_installed {
+        return true;
+    }
+    if fs::canonicalize(path).is_ok_and(|target| target.ends_with("bin/snap")) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut prefix = Vec::new();
+    file.take(8192).read_to_end(&mut prefix).is_ok()
+        && !(prefix.starts_with(b"#!")
+            && prefix
+                .windows(b"/snap/bin/firefox".len())
+                .any(|bytes| bytes == b"/snap/bin/firefox"))
+}
+
 fn detect_browsers() -> Vec<DetectedBrowser> {
+    #[cfg(target_os = "linux")]
     use Browser::*;
     let env_path = |key| {
         std::env::var_os(key)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
-    if cfg!(target_os = "linux") {
+    #[cfg(not(target_os = "linux"))]
+    return platform_browsers(env_path);
+    #[cfg(target_os = "linux")]
+    {
         let Some(home) = env_path("HOME") else {
             return Vec::new();
         };
         let config = env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
         let path = std::env::var_os("PATH").unwrap_or_default();
-        return [
+        let firefox_snap = [
+            "/snap/firefox/current/meta/snap.yaml",
+            "/var/lib/snapd/snap/firefox/current/meta/snap.yaml",
+        ]
+        .iter()
+        .any(|path| Path::new(path).is_file());
+        [
             (
                 Brave,
                 config.join("BraveSoftware/Brave-Browser"),
@@ -376,7 +311,11 @@ fn detect_browsers() -> Vec<DetectedBrowser> {
                 config.join("microsoft-edge"),
                 &["microsoft-edge", "microsoft-edge-stable"],
             ),
-            (Firefox, home.join(".mozilla/firefox"), &["firefox"]),
+            (
+                Firefox,
+                home.join(".mozilla/firefox"),
+                &["firefox", "firefox-esr"],
+            ),
             (Opera, config.join("opera"), &["opera"]),
             (
                 Vivaldi,
@@ -387,14 +326,53 @@ fn detect_browsers() -> Vec<DetectedBrowser> {
         ]
         .into_iter()
         .filter_map(|(browser, root, commands)| {
-            let profiles = browser_profiles(browser, &root);
-            let installed = std::env::split_paths(&path)
-                .filter(|dir| dir.is_absolute())
-                .any(|dir| commands.iter().any(|name| dir.join(name).is_file()));
-            (installed || !profiles.is_empty()).then_some(DetectedBrowser { browser, profiles })
+            let firefox_flatpak = browser == Firefox
+                && [
+                    home.join(
+                        ".local/share/flatpak/app/org.mozilla.firefox/current/active/metadata",
+                    ),
+                    PathBuf::from(
+                        "/var/lib/flatpak/app/org.mozilla.firefox/current/active/metadata",
+                    ),
+                ]
+                .iter()
+                .any(|path| path.is_file());
+            let installed = firefox_flatpak
+                || std::env::split_paths(&path)
+                    .chain([PathBuf::from("/usr/bin"), PathBuf::from("/snap/bin")])
+                    .filter(|dir| dir.is_absolute())
+                    .any(|dir| {
+                        commands.iter().any(|name| {
+                            linux_browser_executable(&dir.join(name), browser, firefox_snap)
+                        })
+                    });
+            if !installed {
+                return None;
+            }
+            let mut profiles = browser_profiles(browser, &root);
+            if browser == Firefox {
+                for root in [
+                    config.join("mozilla/firefox"),
+                    home.join(".var/app/org.mozilla.firefox/config/mozilla/firefox"),
+                    home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+                    home.join("snap/firefox/common/.mozilla/firefox"),
+                ] {
+                    for profile in browser_profiles(browser, &root) {
+                        if !profiles.iter().any(|entry| entry.value == profile.value) {
+                            profiles.push(profile);
+                        }
+                    }
+                }
+            }
+            (!profiles.is_empty()).then_some(DetectedBrowser { browser, profiles })
         })
-        .collect();
+        .collect()
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_browsers(env_path: impl Fn(&str) -> Option<PathBuf>) -> Vec<DetectedBrowser> {
+    use Browser::*;
     let rows = if cfg!(target_os = "macos") {
         let Some(home) = env_path("HOME") else {
             return Vec::new();
@@ -490,9 +468,50 @@ fn detect_browsers() -> Vec<DetectedBrowser> {
     rows.into_iter()
         .filter_map(|(browser, root, installed)| {
             let profiles = browser_profiles(browser, &root);
-            (installed || !profiles.is_empty()).then_some(DetectedBrowser { browser, profiles })
+            (installed && (browser == Safari || !profiles.is_empty()))
+                .then_some(DetectedBrowser { browser, profiles })
         })
         .collect()
+}
+
+fn browser_selector(
+    settings: &DownloadAuthSettings,
+    detected: &[DetectedBrowser],
+) -> Result<String, &'static str> {
+    let browser = settings.browser.ok_or("download_auth_browser_required")?;
+    let entry = detected
+        .iter()
+        .find(|entry| entry.browser == browser)
+        .ok_or("download_auth_browser_unavailable")?;
+    if browser == Browser::Safari {
+        return Ok(browser.as_str().into());
+    }
+    let profile = if let Some(value) = &settings.profile {
+        let mut matches = entry.profiles.iter().filter(|profile| {
+            profile.value == *value
+                || Path::new(&profile.value)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    == Some(value.as_str())
+        });
+        matches.next().filter(|_| matches.next().is_none())
+    } else {
+        entry
+            .profiles
+            .iter()
+            .filter_map(|profile| {
+                let database = cookie_database(browser, Path::new(&profile.value))?;
+                let modified = database
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok());
+                Some((modified, profile))
+            })
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, profile)| profile)
+    }
+    .ok_or("download_auth_invalid_profile")?;
+    Ok(format!("{}:{}", browser.as_str(), profile.value))
 }
 
 #[tauri::command]
@@ -549,18 +568,35 @@ pub(crate) async fn pick_download_cookie_file(
 }
 
 #[tauri::command]
-pub(crate) fn save_download_auth_settings(
+pub(crate) async fn save_download_auth_settings(
     window: WebviewWindow,
     settings: DownloadAuthSettings,
 ) -> Result<DownloadAuthSettings, &'static str> {
     check_main_window(&window)?;
     let settings = settings.validate()?;
     let path = settings_path(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || save_settings(&path, settings))
+        .await
+        .map_err(|_| "download_auth_unavailable")?
+}
+
+fn save_settings(
+    path: &Path,
+    mut settings: DownloadAuthSettings,
+) -> Result<DownloadAuthSettings, &'static str> {
+    if settings.mode == CookieMode::Browser {
+        let selector = browser_selector(&settings, &detect_browsers())?;
+        if settings.profile.is_some() {
+            settings.profile = selector
+                .split_once(':')
+                .map(|(_, profile)| profile.to_owned());
+        }
+    }
     let mut picked = PICKED_COOKIE_FILE
         .lock()
         .map_err(|_| "download_auth_unavailable")?;
     if let Some(cookie_file) = &settings.cookie_file {
-        let stored = read_settings(&path)
+        let stored = read_settings(path)
             .ok()
             .and_then(|stored| stored.cookie_file);
         if picked.as_ref() != Some(cookie_file) && stored.as_ref() != Some(cookie_file) {
@@ -608,7 +644,6 @@ fn open_cookie_file(path: &Path) -> Result<BufReader<File>, &'static str> {
 }
 
 /// Call before appending `--` and the media URL. Keep the returned file alive until the child exits.
-/// The skip decision uses the original fetch URL and happens before any cookie file access.
 pub(crate) fn apply_cookie_args(
     command: &mut Command,
     settings: &DownloadAuthSettings,
@@ -622,20 +657,10 @@ pub(crate) fn apply_cookie_args(
     {
         return Ok(None);
     }
-    for pattern in &settings.skip_sites {
-        if SiteRule::parse(pattern)?.matches(url) {
-            return Ok(None);
-        }
-    }
     match settings.mode {
         CookieMode::Off => Ok(None),
         CookieMode::Browser => {
-            let browser = settings.browser.ok_or("download_auth_browser_required")?;
-            let mut selector = browser.as_str().to_owned();
-            if let Some(profile) = &settings.profile {
-                selector.push(':');
-                selector.push_str(profile);
-            }
+            let selector = browser_selector(settings, &detect_browsers())?;
             command.args(["--cookies-from-browser", &selector]);
             Ok(None)
         }
@@ -665,90 +690,96 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn skip_rules_use_hostname_and_path_segment_boundaries() {
-        let rule = SiteRule::parse("Example.com./videos").unwrap();
-        for url in [
-            "https://example.com/videos?sort=recent",
-            "https://media.example.com./videos/private",
-            "https://example.com/%76ideos/private",
-        ] {
-            assert!(rule.matches(&Url::parse(url).unwrap()), "{url}");
-        }
-        for url in [
-            "https://notexample.com/videos",
-            "https://example.com.evil.test/videos",
-            "https://example.com/videos-extra",
-            "https://example.com/videos%2fprivate",
-            "https://example.com/?from=/videos",
-        ] {
-            assert!(!rule.matches(&Url::parse(url).unwrap()), "{url}");
-        }
-        for pattern in [
-            "https://example.com",
-            "example.com:443",
-            "example.com/video/..",
-            "example.com/%2e%2e",
-            "/example.com",
-        ] {
-            assert!(SiteRule::parse(pattern).is_err(), "{pattern}");
-        }
-    }
-
-    #[test]
-    fn off_and_skipped_jobs_add_no_arguments() {
-        let mut command = Command::new("yt-dlp");
-        let url = Url::parse("https://cdn.example.com/video").unwrap();
-        let off = DownloadAuthSettings::default();
+    fn legacy_skip_rules_are_ignored_and_off_adds_no_arguments() {
+        let settings: DownloadAuthSettings =
+            serde_json::from_str(r#"{"skipSites":["old.example"]}"#).unwrap();
         assert!(
-            apply_cookie_args(&mut command, &off, &url)
+            serde_json::to_value(&settings)
                 .unwrap()
+                .get("skipSites")
                 .is_none()
         );
-        let skipped = DownloadAuthSettings {
-            mode: CookieMode::File,
-            cookie_file: Some(std::env::temp_dir().join("unopened-cookie-file.txt")),
-            skip_sites: vec!["example.com".into()],
-            ..Default::default()
-        }
-        .validate()
-        .unwrap();
+        let mut command = Command::new("yt-dlp");
+        let url = Url::parse("https://example.com/video").unwrap();
         assert!(
-            apply_cookie_args(&mut command, &skipped, &url)
+            apply_cookie_args(&mut command, &settings, &url)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(command.get_args().len(), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn browser_mode_requires_explicit_browser_and_valid_profile_name() {
+    fn firefox_snap_launcher_requires_snap_installation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firefox");
+        fs::write(&path, b"#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!linux_browser_executable(&path, Browser::Firefox, false));
+        assert!(linux_browser_executable(&path, Browser::Firefox, true));
+    }
+
+    #[test]
+    fn firefox_profiles_resolve_relative_and_external_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("firefox");
+        let relative = root.join("Profiles/abc.default-release");
+        let external = dir.path().join("external profile");
+        for path in [&relative, &external] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("cookies.sqlite"), []).unwrap();
+        }
+        fs::write(root.join("profiles.ini"), format!(
+            "[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/abc.default-release\n[Profile1]\nName=Work\nIsRelative=0\nPath={}\n[Profile2]\nName=Deleted\nIsRelative=1\nPath=Profiles/stale\n",
+            external.display()
+        )).unwrap();
+        let profiles = browser_profiles(Browser::Firefox, &root);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].value, relative.to_str().unwrap());
+        assert_eq!(profiles[1].value, external.to_str().unwrap());
+    }
+
+    #[test]
+    fn browser_selector_resolves_real_profiles_and_rejects_stale_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("Profile 1");
+        fs::create_dir_all(profile.join("Network")).unwrap();
+        fs::write(profile.join("Network/Cookies"), []).unwrap();
+        fs::write(
+            profile.join("Preferences"),
+            r#"{"profile":{"name":"Work"}}"#,
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("Empty Profile")).unwrap();
+        fs::write(dir.path().join("Empty Profile/Preferences"), "{}").unwrap();
+        let profiles = browser_profiles(Browser::Chrome, dir.path());
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].label, "Work (Profile 1)");
+        let detected = [DetectedBrowser {
+            browser: Browser::Chrome,
+            profiles,
+        }];
         let mut settings = DownloadAuthSettings {
             mode: CookieMode::Browser,
+            browser: Some(Browser::Chrome),
+            profile: Some("Profile 1".into()),
             ..Default::default()
         };
+        let expected = format!("chrome:{}", profile.display());
+        assert_eq!(browser_selector(&settings, &detected).unwrap(), expected);
+        settings.profile = None;
+        assert_eq!(browser_selector(&settings, &detected).unwrap(), expected);
+        settings.profile = Some("Old profile".into());
         assert_eq!(
-            settings.clone().validate().unwrap_err(),
-            "download_auth_browser_required"
+            browser_selector(&settings, &detected),
+            Err("download_auth_invalid_profile")
         );
-        settings.browser = Some(Browser::Chrome);
-        for profile in ["../Default", "Default+kwallet", "Default::none"] {
-            settings.profile = Some(profile.into());
-            assert_eq!(
-                settings.clone().validate().unwrap_err(),
-                "download_auth_invalid_profile"
-            );
-        }
-        settings.profile = Some(" Profile 1 ".into());
-        let mut command = Command::new("yt-dlp");
-        let url = Url::parse("https://example.com/video").unwrap();
-        assert!(
-            apply_cookie_args(&mut command, &settings.validate().unwrap(), &url)
-                .unwrap()
-                .is_none()
-        );
+        settings.browser = Some(Browser::Firefox);
         assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["--cookies-from-browser", "chrome:Profile 1"]
+            browser_selector(&settings, &detected),
+            Err("download_auth_browser_unavailable")
         );
     }
 

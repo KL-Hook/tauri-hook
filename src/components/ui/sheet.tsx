@@ -42,6 +42,7 @@ function SheetOverlay({
 
 function SheetContent({
   className,
+  overlayClassName,
   children,
   side = "right",
   showCloseButton = true,
@@ -54,10 +55,11 @@ function SheetContent({
 } & {
   side?: "top" | "right" | "bottom" | "left" | "center"
   showCloseButton?: boolean
+  overlayClassName?: string
 }) {
   return (
     <>
-      <SheetOverlay />
+      <SheetOverlay className={overlayClassName} />
       <SheetPrimitive.DialogContent
         data-side={side}
         className={cn(

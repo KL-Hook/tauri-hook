@@ -302,9 +302,16 @@ fn configure_linux_graphics(config: &tauri::utils::config::Config, graphics_reco
         .is_some_and(|settings| settings.disable_hardware_acceleration);
 
     if disable_acceleration || graphics_recovery {
-        // Select a compatible renderer before GTK creates the WebKit processes.
-        // SAFETY: run() calls this at desktop entry, before Tauri initializes its runtime.
-        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+        // These variables must be set before GTK/WebKit creates the first WebView.
+        // Disabling compositing avoids a GPU process being selected before the
+        // WebKit settings object receives HardwareAccelerationPolicy::Never.
+        // DMABUF remains disabled because it is a common source of blank pages
+        // on Linux drivers while software rendering is active.
+        // SAFETY: run() calls this before Tauri initializes its runtime.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
     }
 }
 
@@ -442,6 +449,7 @@ pub fn run() {
             download_desktop::open_download_folder,
             download::run_download_queue,
             dependencies::get_ytdlp_status,
+            dependencies::check_ytdlp_stable_update,
             dependencies::get_dependency_source,
             dependencies::set_dependency_source,
             dependencies::install_ytdlp_stable,

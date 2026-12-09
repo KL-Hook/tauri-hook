@@ -461,7 +461,7 @@ function App() {
     if (!isTauri() || !previewId || !previewUrl) return;
     let currentRequest = true;
     type Preview = { title?: string | null; thumbnail?: string | null; duration?: number | null; heights?: number[] };
-    function applyPreview(preview?: Preview) {
+    function applyPreview(preview?: Preview, error?: unknown) {
       if (!currentRequest) return;
       setQueue((current) => current.map((task) => task.id === previewId ? {
         ...task,
@@ -469,10 +469,12 @@ function App() {
         thumbnail: preview?.thumbnail || undefined,
         duration: preview?.duration ?? undefined,
         heights: preview?.heights,
+        selectedHeight: task.selectedHeight !== undefined && preview?.heights?.includes(task.selectedHeight) ? task.selectedHeight : undefined,
         previewResolved: true,
+        previewNeedsAuth: error === "preview_youtube_auth_required",
       } : task));
     }
-    void invoke<Preview>("get_download_preview", { url: previewUrl }).then(applyPreview, () => applyPreview());
+    void invoke<Preview>("get_download_preview", { url: previewUrl }).then(applyPreview, (error: unknown) => applyPreview(undefined, error));
     return () => { currentRequest = false; };
   }, [previewId, previewUrl, previewRevision]);
 
@@ -480,7 +482,13 @@ function App() {
     if (!isTauri() || downloading) return;
     const requests = queue
       .filter((task) => !task.status || task.status === "waiting" || task.status === "failed")
-      .map(({ id, url, quality, heights, format }) => ({ id, url, quality: effectiveQuality(quality, heights), format }));
+      .map(({ id, url, quality, heights, selectedHeight, format }) => ({
+        id,
+        url,
+        quality: effectiveQuality(quality, heights, selectedHeight),
+        exactHeight: selectedHeight !== undefined && heights?.includes(selectedHeight),
+        format,
+      }));
     if (!requests.length) return;
 
     type TaskEvent =

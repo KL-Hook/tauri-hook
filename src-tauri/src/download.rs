@@ -34,10 +34,13 @@ impl Drop for RunGuard {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct DownloadRequest {
     id: String,
     url: String,
     quality: Option<String>,
+    #[serde(default)]
+    exact_height: bool,
     format: String,
 }
 
@@ -63,6 +66,7 @@ fn media_url(value: &str) -> Result<tauri::Url, &'static str> {
 fn validate(request: &DownloadRequest) -> Result<MediaOptions, &'static str> {
     let url = media_url(&request.url)?;
     let height = match request.quality.as_deref() {
+        None | Some("best") if request.exact_height => return Err("invalid_request"),
         None | Some("best") => String::new(),
         Some(quality) => {
             let height = quality
@@ -70,7 +74,8 @@ fn validate(request: &DownloadRequest) -> Result<MediaOptions, &'static str> {
                 .and_then(|value| value.parse::<u32>().ok())
                 .filter(|value| (1..=16384).contains(value))
                 .ok_or("invalid_request")?;
-            format!("[height<={height}]")
+            let operator = if request.exact_height { "=" } else { "<=" };
+            format!("[height{operator}{height}]")
         }
     };
     let format = request.format.to_ascii_lowercase();
@@ -88,7 +93,7 @@ fn validate(request: &DownloadRequest) -> Result<MediaOptions, &'static str> {
     })
 }
 
-fn ytdlp_command(ytdlp: &Path) -> Command {
+fn ytdlp_command(ytdlp: &Path, url: &tauri::Url) -> Command {
     let mut command = Command::new(ytdlp);
     command.args([
         "--ignore-config",
@@ -97,6 +102,17 @@ fn ytdlp_command(ytdlp: &Path) -> Command {
         "--playlist-items",
         "1",
     ]);
+    if matches!(url.host_str(), Some("youtu.be"))
+        || url.domain().is_some_and(|host| {
+            host == "youtube.com"
+                || host.ends_with(".youtube.com")
+                || host == "youtube-nocookie.com"
+                || host.ends_with(".youtube-nocookie.com")
+        })
+    {
+        // yt-dlp enables Deno by default. Also allow an installed Node.js runtime.
+        command.args(["--js-runtimes", "node"]);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -121,7 +137,8 @@ fn read_video_preview(
     auth: &super::download_auth::DownloadAuthSettings,
 ) -> Result<VideoPreview, &'static str> {
     let mut output = tempfile::tempfile().map_err(|_| "preview_unavailable")?;
-    let mut command = ytdlp_command(ytdlp);
+    let mut stderr = tempfile::tempfile().map_err(|_| "preview_unavailable")?;
+    let mut command = ytdlp_command(ytdlp, url);
     super::network::apply_download_proxy(&mut command, proxy);
     let _cookies = super::download_auth::apply_cookie_args(&mut command, auth, url)?;
     let mut child = command
@@ -129,7 +146,7 @@ fn read_video_preview(
             "--skip-download",
             "--ignore-no-formats-error",
             "--socket-timeout",
-            "8",
+            "12",
             "--retries",
             "0",
             "--extractor-retries",
@@ -142,7 +159,7 @@ fn read_video_preview(
         ])
         .arg(url.as_str())
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr.try_clone().map_err(|_| "preview_unavailable")?)
         .stdout(output.try_clone().map_err(|_| "preview_unavailable")?)
         .spawn()
         .map_err(|_| "yt_dlp_unavailable")?;
@@ -150,8 +167,26 @@ fn read_video_preview(
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return Err("preview_unavailable"),
-            Ok(None) if start.elapsed() < Duration::from_secs(20) => {
+            Ok(Some(_)) => {
+                let mut tail = String::new();
+                if let Ok(len) = stderr.metadata().map(|meta| meta.len())
+                    && stderr
+                        .seek(SeekFrom::Start(len.saturating_sub(8192)))
+                        .is_ok()
+                {
+                    let _ = stderr.take(8192).read_to_string(&mut tail);
+                }
+                return Err(
+                    if tail.contains("confirm you’re not a bot")
+                        || tail.contains("confirm you're not a bot")
+                    {
+                        "preview_youtube_auth_required"
+                    } else {
+                        "preview_unavailable"
+                    },
+                );
+            }
+            Ok(None) if start.elapsed() < Duration::from_secs(35) => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             _ => {
@@ -245,7 +280,7 @@ fn build_command(
     if ffmpeg.is_none() && (!video || format == "mkv") {
         return Err("ffmpeg_required");
     }
-    let mut cmd = ytdlp_command(ytdlp);
+    let mut cmd = ytdlp_command(ytdlp, url);
     super::network::apply_download_proxy(&mut cmd, proxy);
     cmd.args([
         "--max-downloads",
@@ -355,6 +390,41 @@ fn confirmed_output(line: &str, destination: &Path, format: &str) -> Option<Path
     Some(full_path)
 }
 
+fn downloaded_video_height(ffmpeg: &Path, path: &Path) -> Option<u32> {
+    use std::ffi::OsStr;
+
+    let ffprobe = ffmpeg.with_file_name(if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    });
+    let options = [
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "mov,matroska,webm",
+        "-select_streams",
+        "V:0",
+        "-show_entries",
+        "stream=height",
+        "-of",
+        "csv=p=0",
+        "-i",
+    ];
+    super::dependencies::probe_output_line(
+        &ffprobe,
+        options
+            .into_iter()
+            .map(OsStr::new)
+            .chain([path.as_os_str()]),
+    )?
+    .parse::<u32>()
+    .ok()
+    .filter(|height| (1..=16384).contains(height))
+}
+
 fn classify_failure(stderr: &str) -> &'static str {
     let stderr = stderr.to_ascii_lowercase();
     if stderr.contains("requested format is not available") {
@@ -411,7 +481,9 @@ fn run_process(
             } else if let Some(path) = confirmed_output(line, destination, format) {
                 output = Some(path);
             } else if let Some(value) = line.strip_prefix(HEIGHT_PREFIX) {
-                height = value.parse::<u32>().ok().filter(|value| *value > 0);
+                height = serde_json::from_str::<u32>(value)
+                    .ok()
+                    .filter(|value| (1..=16384).contains(value));
             }
         }
     }
@@ -499,7 +571,17 @@ pub(crate) async fn run_download_queue(
                 if ffmpeg.is_none() && result == Err("format_unavailable") {
                     return Err("ffmpeg_or_format_unavailable");
                 }
-                result
+                result.map(|(path, height)| {
+                    let height = if options.video {
+                        ffmpeg
+                            .as_deref()
+                            .and_then(|exe| downloaded_video_height(exe, &path))
+                            .or(height)
+                    } else {
+                        None
+                    };
+                    (path, height)
+                })
             });
             let event = match result {
                 Ok((path, height)) => TaskEvent::Completed { id, path, height },
@@ -529,11 +611,30 @@ mod tests {
     }
 
     #[test]
+    fn youtube_preview_and_download_command_enable_node() {
+        for (url, youtube) in [
+            ("https://www.youtube.com/watch?v=Gw0RhBzuNi0", true),
+            ("https://youtu.be/Gw0RhBzuNi0", true),
+            ("https://www.bilibili.com/video/BV1tnkZzAEas/", false),
+            ("https://youtube.com.example.org/watch?v=Gw0RhBzuNi0", false),
+        ] {
+            let command = ytdlp_command(Path::new("yt-dlp"), &media_url(url).unwrap());
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                args.windows(2)
+                    .any(|pair| pair == ["--js-runtimes", "node"]),
+                youtube
+            );
+        }
+    }
+
+    #[test]
     fn validation_rejects_credentials_and_invalid_format_pairs() {
         let mut request = DownloadRequest {
             id: "test".into(),
             url: "https://user@example.com/media".into(),
             quality: Some("720p".into()),
+            exact_height: false,
             format: "MP4".into(),
         };
         assert!(validate(&request).is_err());
@@ -554,6 +655,11 @@ mod tests {
             &args[args.len() - 2..],
             &["--", "https://example.com/media"]
         );
+        request.exact_height = true;
+        assert_eq!(validate(&request).unwrap().height, "[height=720]");
+        request.quality = Some("best".into());
+        assert!(validate(&request).is_err());
+        request.exact_height = false;
         request.format = "MP3".into();
         assert!(validate(&request).is_err());
         request.quality = None;
@@ -613,14 +719,23 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
         let file = destination.join("finished media.mp4");
         let marker = format!("QT_FILE:{}", serde_json::to_string(&file).unwrap());
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "printf '%s\\n' 'QT_PROGRESS:40%' 'QT_PROGRESS:20%' 'QT_PROGRESS:100%'; touch \"$1\"; printf '%s\\n' \"$2\" 'QT_HEIGHT:1080'; exit 101", "fixture"])
+        command.args(["-c", "printf '%s\\n' 'QT_PROGRESS:40%' 'QT_PROGRESS:20%' 'QT_PROGRESS:100%'; touch \"$1\"; printf '%s\\n' \"$2\" 'QT_HEIGHT:360'; exit 101", "fixture"])
             .arg(&file).arg(&marker);
         let mut progress = Vec::new();
         assert_eq!(
             run_process(command, &destination, "mp4", |value| progress.push(value)),
-            Ok((file, Some(1080)))
+            Ok((file.clone(), Some(360)))
         );
         assert_eq!(progress, [40, 99]);
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf '%s\\n' \"$1\" 'QT_HEIGHT:NA'", "fixture"])
+            .arg(&marker);
+        assert_eq!(
+            run_process(command, &destination, "mp4", |_| {}),
+            Ok((file, None))
+        );
 
         let mut command = Command::new("/bin/sh");
         command.args([
