@@ -1,4 +1,4 @@
-name: Linux Lite release
+name: Linux Lite and Windows release
 
 on:
   push:
@@ -10,8 +10,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-lite-${{ github.ref }}
+  group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  BUN_VERSION: '1.4.5'
 
 jobs:
   build:
@@ -88,39 +91,106 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  windows:
+    name: Build Windows x64 installer
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Check release version
+        shell: bash
+        run: |
+          version=$(bun -e 'console.log((await Bun.file("src-tauri/tauri.conf.json").json()).version)')
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag must match Tauri version: v$version" >&2
+            exit 1
+          fi
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc -vV
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-x64
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+      - name: Check and test
+        run: |
+          bun run --bun tsc -p scripts/tsconfig.json --noEmit
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build Windows NSIS installer
+        run: bun run tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis --no-sign -- --locked
+      - name: Smoke-test Windows install and startup
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $bundle = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $installers = @(Get-ChildItem -Path $bundle -Filter '*-setup.exe' -File)
+          if ($installers.Count -ne 1) { throw "Expected one NSIS installer, got $($installers.Count)" }
+          $destination = Join-Path $env:RUNNER_TEMP 'qt-hook-smoke'
+          $setup = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$destination" -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "NSIS installer exited with $($setup.ExitCode)" }
+          $exe = Join-Path $destination 'tauri-hook.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Installed executable not found: $exe" }
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            if ($app.WaitForExit(10000)) { throw "Installed app exited during startup with $($app.ExitCode)" }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -InputObject $app }
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-x64
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     name: Create release draft
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v7
         with:
-          pattern: linux-lite-*
+          pattern: '{linux-lite-*,windows-x64}'
           path: release-assets
           merge-multiple: true
       - name: Generate checksum manifest
         working-directory: release-assets
         run: |
           shopt -s nullglob
-          packages=(*_lite.deb)
-          [[ ${#packages[@]} == 2 ]]
+          packages=(*_lite.deb *-setup.exe)
+          [[ ${#packages[@]} == 3 ]]
           sha256sum "${packages[@]}" > SHA256SUMS
       - name: Create draft on GitHub
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_NOTES: |
+            Windows x64: download and run the NSIS installer. This installer is unsigned and may trigger a Windows SmartScreen warning.
+            yt-dlp and FFmpeg are not bundled; install them separately before using download and merge features.
         shell: bash
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          args=(--draft --verify-tag --title "QT-Hook $tag" --generate-notes)
+          args=(--draft --verify-tag --title "QT-Hook $tag" --notes "$RELEASE_NOTES")
           if [[ "$tag" == *-* ]]; then args+=(--prerelease); fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release-assets/*.deb release-assets/SHA256SUMS --clobber
+            gh release upload "$tag" release-assets/*_lite.deb release-assets/*-setup.exe release-assets/SHA256SUMS --clobber
             gh release edit "$tag" "${args[@]}"
           else
-            gh release create "$tag" "${args[@]}" release-assets/*.deb release-assets/SHA256SUMS
+            gh release create "$tag" "${args[@]}" release-assets/*_lite.deb release-assets/*-setup.exe release-assets/SHA256SUMS
           fi
