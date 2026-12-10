@@ -142,18 +142,6 @@ fn asset_name() -> Result<&'static str, String> {
     }
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    assets: Vec<Asset>,
-}
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    digest: Option<String>,
-    size: u64,
-}
-
 #[derive(Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub(crate) enum InstallProgress {
@@ -172,38 +160,9 @@ struct StableRelease {
     size: Option<u64>,
 }
 
-fn valid_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= 32
-        && tag
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-async fn release_request(
-    request: reqwest::RequestBuilder,
-    stage: &str,
-) -> Result<reqwest::Response, String> {
-    request
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("{stage}: {}", error.without_url()))
-}
-
 async fn api_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
-    let metadata = release_request(
-        client.get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"),
-        "GitHub release API",
-    )
-    .await?;
-    let release: Release =
-        serde_json::from_slice(&metadata.bytes().await.map_err(disk_error)?).map_err(disk_error)?;
-    if !valid_tag(&release.tag_name) {
+    let release = crate::release::latest(client, "yt-dlp/yt-dlp", "GitHub release API").await?;
+    if !crate::release::valid_version_tag(&release.tag_name) {
         return Err("Invalid yt-dlp release tag".into());
     }
     let asset = release
@@ -211,63 +170,27 @@ async fn api_release(client: &reqwest::Client, name: &str) -> Result<StableRelea
         .iter()
         .find(|asset| asset.name == name && (1..=MAX_SIZE).contains(&asset.size))
         .ok_or("Missing yt-dlp release asset")?;
-    let digest = asset
-        .digest
-        .as_deref()
-        .and_then(|digest| digest.strip_prefix("sha256:"))
-        .filter(|digest| valid_digest(digest))
-        .ok_or("Missing valid SHA-256 digest")?;
+    let size = asset.size;
+    let digest = crate::release::asset_digest(asset).ok_or("Missing valid SHA-256 digest")?;
     Ok(StableRelease {
         tag: release.tag_name,
-        digest: digest.to_owned(),
-        size: Some(asset.size),
+        digest,
+        size: Some(size),
     })
 }
 
 async fn page_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
-    let latest = release_request(
-        client.get(format!("{RELEASES}/latest")),
-        "GitHub release page",
+    let (tag, digest) = crate::release::release_checksum(
+        client,
+        RELEASES,
+        "SHA2-256SUMS",
+        name,
+        crate::release::valid_version_tag,
     )
     .await?;
-    // Pin both the checksum and the binary to the resolved tag in case latest changes.
-    let tag = latest
-        .url()
-        .as_str()
-        .strip_prefix(&format!("{RELEASES}/tag/"))
-        .filter(|tag| valid_tag(tag))
-        .ok_or("Invalid GitHub release page redirect")?
-        .to_owned();
-    let mut response = release_request(
-        client.get(format!("{RELEASES}/download/{tag}/SHA2-256SUMS")),
-        "GitHub release checksums",
-    )
-    .await?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("GitHub release checksums: {}", error.without_url()))?
-    {
-        if bytes.len() + chunk.len() > 64 * 1024 {
-            return Err("GitHub release checksum file is too large".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let text = std::str::from_utf8(&bytes).map_err(disk_error)?;
-    let digest = text
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let digest = fields.next()?;
-            let file = fields.next()?;
-            let file = file.strip_prefix('*').unwrap_or(file);
-            (file == name && fields.next().is_none() && valid_digest(digest)).then_some(digest)
-        })
-        .ok_or("GitHub release has no valid checksum for this yt-dlp asset")?;
     Ok(StableRelease {
         tag,
-        digest: digest.to_owned(),
+        digest: digest.ok_or("GitHub release has no valid checksum for this yt-dlp asset")?,
         size: None,
     })
 }
@@ -303,7 +226,7 @@ async fn install(
     let release = latest_release(&client, name).await?;
     let _ = progress.send(InstallProgress::DownloadingUnknown);
     let tag = release.tag;
-    let mut response = release_request(
+    let mut response = crate::release::request(
         client.get(format!("{RELEASES}/download/{tag}/{name}")),
         "GitHub yt-dlp download",
     )
@@ -337,11 +260,7 @@ async fn install(
         }
     }
     let _ = progress.send(InstallProgress::Verifying);
-    let actual: String = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let actual = crate::release::hex_digest(hash);
     if expected_size.is_some_and(|size| data.len() as u64 != size) {
         return Err("Unexpected yt-dlp download size".into());
     }

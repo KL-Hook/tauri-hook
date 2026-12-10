@@ -5,6 +5,7 @@ mod download_auth;
 mod download_desktop;
 mod ffmpeg;
 mod network;
+mod release;
 mod tray;
 mod tray_language;
 mod window_size;

@@ -1,7 +1,6 @@
 use super::dependencies::{
     self, Dependency, DependencySourceStatus, InstallProgress, Mutation, SystemBinary,
 };
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -46,35 +45,8 @@ fn asset() -> Result<(&'static str, &'static str), String> {
     Ok((repo, name))
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-struct Asset {
-    id: u64,
-    name: String,
-    size: u64,
-    digest: Option<String>,
-}
-
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
-}
-
-fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn valid_tag(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 96
-        && !value.starts_with('.')
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 fn version_dir(dir: &Path, digest: &str) -> PathBuf {
@@ -110,7 +82,7 @@ pub(super) fn managed_status(dir: &Path) -> SystemBinary {
     let Ok(digest) = fs::read_to_string(dir.join(ACTIVE)) else {
         return SystemBinary::Missing;
     };
-    if !valid_digest(&digest) {
+    if !crate::release::valid_digest(&digest) {
         return SystemBinary::Missing;
     }
     let installed = version_dir(dir, &digest);
@@ -267,11 +239,7 @@ async fn download_archive(
     }
     archive.flush().map_err(error)?;
     let _ = progress.send(InstallProgress::Verifying);
-    let actual: String = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let actual = crate::release::hex_digest(hash);
     if size.is_some_and(|size| received != size) || actual != digest {
         return Err("FFmpeg SHA-256 verification failed".into());
     }
@@ -300,19 +268,10 @@ async fn release_metadata(
     client: &reqwest::Client,
     repo: &str,
     name: &str,
-) -> Result<(String, Asset, String), String> {
-    let response = client
-        .get(format!(
-            "https://api.github.com/repos/{repo}/releases/latest"
-        ))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|err| request_error("GitHub release metadata", &err))?;
-    let release: Release =
-        serde_json::from_slice(&response.bytes().await.map_err(error)?).map_err(error)?;
+) -> Result<(String, crate::release::Asset, String), String> {
+    let release = crate::release::latest(client, repo, "GitHub release metadata").await?;
     let tag = release.tag_name;
-    if !valid_tag(&tag) {
+    if !crate::release::valid_release_tag(&tag) {
         return Err("Invalid FFmpeg release tag".into());
     }
     let asset = release
@@ -320,66 +279,9 @@ async fn release_metadata(
         .into_iter()
         .find(|asset| asset.name == name && (1..=MAX_ARCHIVE).contains(&asset.size))
         .ok_or("FFmpeg release asset not found")?;
-    let digest = asset
-        .digest
-        .as_deref()
-        .and_then(|value| value.strip_prefix("sha256:"))
-        .filter(|value| valid_digest(value))
-        .ok_or("FFmpeg release has no valid SHA-256 digest")?
-        .to_ascii_lowercase();
+    let digest = crate::release::asset_digest(&asset)
+        .ok_or("FFmpeg release has no valid SHA-256 digest")?;
     Ok((tag, asset, digest))
-}
-
-fn parse_checksum(text: &str, name: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let digest = fields.next()?;
-        let file = fields.next()?.trim_start_matches('*');
-        (file == name && valid_digest(digest)).then(|| digest.to_ascii_lowercase())
-    })
-}
-
-async fn release_checksum(
-    client: &reqwest::Client,
-    releases: &str,
-    checksum_file: &str,
-    name: &str,
-) -> Result<(String, String), String> {
-    let latest = client
-        .get(format!("{releases}/latest"))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|err| request_error("GitHub release page", &err))?;
-    // Pin both requests to one release, even if latest changes during installation.
-    let tag = latest
-        .url()
-        .as_str()
-        .strip_prefix(&format!("{releases}/tag/"))
-        .filter(|tag| valid_tag(tag))
-        .ok_or("Invalid GitHub release page redirect")?
-        .to_owned();
-    let mut response = client
-        .get(format!("{releases}/download/{tag}/{checksum_file}"))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|err| request_error("GitHub release checksums", &err))?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| request_error("GitHub release checksums", &err))?
-    {
-        if bytes.len() + chunk.len() > 64 * 1024 {
-            return Err("GitHub release checksum file is too large".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let text = std::str::from_utf8(&bytes).map_err(error)?;
-    parse_checksum(text, name)
-        .map(|digest| (tag, digest))
-        .ok_or_else(|| "GitHub release has no checksum for this FFmpeg asset".into())
 }
 
 async fn install(
@@ -408,9 +310,17 @@ async fn install(
             } else {
                 "checksums.sha256".to_owned()
             };
-            let (tag, checksum) = release_checksum(&client, &releases, &checksum_file, name)
-                .await
-                .map_err(|checksum_error| format!("{metadata_error} · {checksum_error}"))?;
+            let (tag, checksum) = crate::release::release_checksum(
+                &client,
+                &releases,
+                &checksum_file,
+                name,
+                crate::release::valid_release_tag,
+            )
+            .await
+            .map_err(|checksum_error| format!("{metadata_error} · {checksum_error}"))?;
+            let checksum = checksum
+                .ok_or("GitHub release has no checksum for this FFmpeg asset")?;
             (tag, None, checksum)
         }
     };
@@ -480,10 +390,10 @@ mod tests {
         let hash = "A".repeat(64);
         let text = format!("{hash}  wrong.tar.xz\ninvalid  ffmpeg.tar.xz\n{hash} *ffmpeg.tar.xz\n");
         assert_eq!(
-            parse_checksum(&text, "ffmpeg.tar.xz"),
+            crate::release::parse_checksum(&text, "ffmpeg.tar.xz"),
             Some(hash.to_ascii_lowercase())
         );
-        assert_eq!(parse_checksum(&text, "missing.tar.xz"), None);
+        assert_eq!(crate::release::parse_checksum(&text, "missing.tar.xz"), None);
     }
 
     #[test]
@@ -522,11 +432,17 @@ mod tests {
                 .timeout(Duration::from_secs(2))
                 .build()
                 .unwrap();
-            release_checksum(&client, &base, "checksums.sha256", "ffmpeg.tar.xz")
-                .await
-                .unwrap()
+            crate::release::release_checksum(
+                &client,
+                &base,
+                "checksums.sha256",
+                "ffmpeg.tar.xz",
+                crate::release::valid_release_tag,
+            )
+            .await
+            .unwrap()
         });
-        assert_eq!(release, ("v8.0".to_owned(), digest));
+        assert_eq!(release, ("v8.0".to_owned(), Some(digest)));
         server.join().unwrap();
     }
 
