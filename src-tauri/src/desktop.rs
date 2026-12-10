@@ -5,7 +5,7 @@ use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::network::{ConnectionError, ProxySettings};
-use crate::tray::{build_tray, TrayMenu, TRAY_ID};
+use crate::tray::{TRAY_ID, TrayMenu, build_tray};
 
 pub(crate) const DESKTOP_SETTINGS_FILE: &str = "desktop-settings.json";
 

@@ -1,3 +1,6 @@
+// Keep the release helpers available while online operations are disabled.
+#![allow(dead_code)]
+
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -31,10 +34,7 @@ pub(crate) async fn latest(
         stage,
     )
     .await?;
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| error.to_string())?;
+    let body = response.bytes().await.map_err(|error| error.to_string())?;
     serde_json::from_slice(&body).map_err(|error| error.to_string())
 }
 
@@ -49,6 +49,15 @@ pub(crate) async fn request(
         .map_err(|error| format!("{stage}: {}", error.without_url()))
 }
 
+/// Online installs and update checks stay disabled until releases can be authenticated
+/// with an independent trust root. GitHub asset digests and same-origin checksum files
+/// only check integrity; neither can authorize an executable or an update.
+pub(crate) fn reject_unsigned_online_operation<T>() -> Result<T, String> {
+    Err("dependency_signature_verification_unavailable".into())
+}
+
+/// Validate the digest used as a directory name by existing managed FFmpeg installs.
+/// This checks the name only, not the authenticity of the binaries.
 pub(crate) fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -119,7 +128,7 @@ pub(crate) async fn release_checksum(
         "GitHub release page",
     )
     .await?;
-    // Pin the checksum request to the resolved tag in case `latest` moves during installation.
+    // Pin the checksum request to the resolved tag in case `latest` moves between requests.
     let tag = page_tag(latest.url().as_str(), releases, valid_tag)
         .ok_or("Invalid GitHub release page redirect")?;
     let mut response = request(
@@ -147,10 +156,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_digests_and_release_tags() {
-        assert!(valid_digest(&"a".repeat(64)));
+    fn unsigned_online_operation_reports_signature_unavailable() {
+        assert_eq!(
+            reject_unsigned_online_operation::<()>(),
+            Err("dependency_signature_verification_unavailable".into())
+        );
+    }
+
+    #[test]
+    fn validates_managed_directory_digest() {
+        assert!(valid_digest(&"aB".repeat(32)));
         assert!(!valid_digest(&"g".repeat(64)));
         assert!(!valid_digest(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn validates_release_tags() {
         assert!(valid_version_tag("2026.12.06"));
         assert!(!valid_version_tag("1.x"));
         assert!(!valid_version_tag(""));
@@ -163,9 +184,7 @@ mod tests {
     #[test]
     fn accepts_only_the_expected_asset_checksum() {
         let hash = "A".repeat(64);
-        let text = format!(
-            "{hash}  wrong.tar.xz\ninvalid  ffmpeg.tar.xz\n{hash} *ffmpeg.tar.xz\n"
-        );
+        let text = format!("{hash}  wrong.tar.xz\ninvalid  ffmpeg.tar.xz\n{hash} *ffmpeg.tar.xz\n");
         assert_eq!(
             parse_checksum(&text, "ffmpeg.tar.xz"),
             Some(hash.to_ascii_lowercase())
@@ -177,15 +196,15 @@ mod tests {
     fn resolves_a_pinned_tag_from_the_release_redirect() {
         let releases = "https://github.com/example/repo/releases";
         assert_eq!(
-            page_tag(
-                &format!("{releases}/tag/v8.0"),
-                releases,
-                valid_release_tag
-            ),
+            page_tag(&format!("{releases}/tag/v8.0"), releases, valid_release_tag),
             Some("v8.0".to_owned())
         );
         assert_eq!(
-            page_tag(&format!("{releases}/tag/bad tag"), releases, valid_release_tag),
+            page_tag(
+                &format!("{releases}/tag/bad tag"),
+                releases,
+                valid_release_tag
+            ),
             None
         );
     }

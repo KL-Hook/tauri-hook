@@ -1,4 +1,4 @@
-import { Film, RefreshCw, Terminal } from "lucide-react";
+import { Clapperboard, Download, RefreshCw } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import type { LanguageCode } from "@/lib/i18n";
@@ -8,12 +8,13 @@ import type { Channel } from "./types";
 import { useDependencies } from "./useDependencies";
 
 export function DependenciesPage({ language, active }: { language: LanguageCode; active: boolean }) {
-  const { t, ff, sys } = getDependencyMessages(language);
+  const { t, ff, sys, signatureUnavailable } = getDependencyMessages(language);
   const native = isTauri();
   const {
     sources, sourceError, sourceBusy, snapshot, operation, checkingUpdate, latestVersion,
     updateError, refreshing, progress, installFailed, error, ffmpegBusy, ffmpegProgress,
     ffmpegError, refreshSource, refreshDependency, checkUpdate, run, installFfmpeg,
+    checkingFfmpegUpdate, ffmpegUpdate, checkFfmpegUpdate,
   } = useDependencies(native);
 
   function label(channel: Channel) {
@@ -36,13 +37,13 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
   const actionsClass = "ml-auto flex flex-wrap items-center justify-end gap-2";
   const inUse = <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-foreground">{t.selected}</span>;
   const dependencies = [
-    { id: "ytdlp", name: "yt-dlp", description: t.engine, icon: Terminal, color: "bg-orange-600" },
-    { id: "ffmpeg", name: "FFmpeg", description: t.media, icon: Film, color: "bg-emerald-700" },
+    { id: "ytdlp", name: "yt-dlp", description: t.engine, icon: Download, color: "bg-orange-600" },
+    { id: "ffmpeg", name: "FFmpeg", description: t.media, icon: Clapperboard, color: "bg-emerald-700" },
   ] as const;
 
   return (
-    <main hidden={!active} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
-      <div className="mx-auto grid max-w-7xl gap-4">
+    <main hidden={!active} className="@container min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
+      <div className="mx-auto grid max-w-7xl gap-4 @3xl:grid-cols-2 @3xl:items-start">
         {dependencies.map(({ id, name, description, icon: Icon, color }) => {
           const current = sources[id];
           const system = current?.system;
@@ -54,6 +55,7 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
           const managedLabel = !managed ? (native && !sourceError[id] ? t.checking : t.pending)
             : managed.status === "ready" ? managed.version : managed.status === "missing" ? t.notInstalled : t.unavailable;
           const activeVersion = selectedSystem ? systemLabel : id === "ytdlp" ? label(snapshot?.selected ?? "bundled") : current?.source === "bundled" && bundled?.status === "ready" ? bundled.version : managedLabel;
+          const hasVersion = ![t.pending, t.checking, t.unavailable, t.notInstalled, t.missing, sys.missing, sys.unavailable].includes(activeVersion);
           return (
             <section key={name} aria-label={name} className="rounded-2xl border bg-card p-4 text-card-foreground">
               <header className="flex items-center gap-3 border-b pb-3">
@@ -63,7 +65,7 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="font-semibold">{name}</h2>
-                    <span className="rounded-lg bg-muted px-2 py-0.5 text-xs text-muted-foreground">{activeVersion}</span>
+                    {hasVersion && <span className="rounded-lg bg-muted px-2 py-0.5 text-xs text-muted-foreground">{activeVersion}</span>}
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
                 </div>
@@ -121,7 +123,7 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                       )}
                       {channel === "stable" && updateError !== undefined && (
                         <div role="alert" className="break-words text-xs text-destructive">
-                          {t.checkFailed}{updateError && ` · ${updateError}`}
+                          {updateError === "dependency_signature_verification_unavailable" ? signatureUnavailable : `${t.checkFailed}${updateError && ` · ${updateError}`}`}
                         </div>
                       )}
                       {operation === channel && (channel === "stable" ? (
@@ -158,16 +160,34 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                         {managed?.status === "ready" && current?.source !== "managed" ? (
                           <Button size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "managed")}>{t.select}</Button>
                         ) : (
-                          <Button size="sm" disabled={!native || locked || (!current && !sourceError[id])} onClick={() => void installFfmpeg(ff.error)}>
-                            {ffmpegError ? t.retry : managed?.status === "ready" ? t.update : t.install}
-                          </Button>
+                          <>
+                            {managed?.status === "ready" && native && (
+                              <Button size="sm" variant="ghost" disabled={locked} onClick={() => void checkFfmpegUpdate()}>
+                                {checkingFfmpegUpdate ? t.checking : t.checkUpdate}
+                              </Button>
+                            )}
+                            <Button
+                              size="sm"
+                              variant={ffmpegUpdate === false ? "secondary" : "default"}
+                              disabled={!native || locked || (managed?.status === "ready" && ffmpegUpdate === false)}
+                              onClick={() => void installFfmpeg(ff.error)}
+                            >
+                              {ffmpegError ? t.retry : managed?.status !== "ready" ? t.install : ffmpegUpdate === false ? t.latest : t.update}
+                            </Button>
+                          </>
                         )}
                       </div>
                     </div>
+                    {managed?.status === "ready" && ffmpegUpdate === true && (
+                      <div role="status" className="text-xs text-muted-foreground">{t.buildAvailable}</div>
+                    )}
+                    {managed?.status === "ready" && ffmpegUpdate === false && (
+                      <div role="status" className="text-xs text-muted-foreground">{t.latest}</div>
+                    )}
                     {ffmpegBusy && <ProgressRow progress={ffmpegProgress} downloading={ff.downloading} extracting={ff.extracting} verifying={t.verifying} busy={t.busy} />}
                     {ffmpegError && (
                       <div role="alert" className="break-words text-xs text-destructive">
-                        {ff.error} · {ffmpegError}
+                        {ffmpegError === "dependency_signature_verification_unavailable" ? signatureUnavailable : <>{ff.error} · {ffmpegError}</>}
                         {ffmpegError.startsWith("GitHub") && <p className="mt-1 text-muted-foreground">{ff.networkHint}</p>}
                       </div>
                     )}
@@ -184,7 +204,7 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                       <Button className="ml-auto" size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "system")}>{sys.use}</Button>
                     )}
                   </div>
-                  {system?.status === "ready" && <p className="break-all text-xs text-muted-foreground">{system.path}</p>}
+                  {system?.status === "ready" && <p className="truncate text-xs text-muted-foreground" title={system.path}>{system.path}</p>}
                   {sourceError[id] && <p role="alert" className="text-xs text-destructive">{sys.failed}</p>}
                 </li>
                 {id === "ytdlp" && error !== undefined && (

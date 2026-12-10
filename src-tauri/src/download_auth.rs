@@ -913,10 +913,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("download-auth.json");
         fs::write(&path, b"{not json").unwrap();
-        assert_eq!(
-            read_settings(&path).unwrap_err(),
-            "download_auth_storage"
-        );
+        assert_eq!(read_settings(&path).unwrap_err(), "download_auth_storage");
         remove_settings(&path).unwrap();
         assert_eq!(read_settings(&path).unwrap().mode, CookieMode::Off);
         remove_settings(&path).unwrap();

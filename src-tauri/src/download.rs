@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -51,11 +51,7 @@ impl TaskControl {
         true
     }
 
-    fn spawn(
-        &mut self,
-        id: &str,
-        mut command: Command,
-    ) -> Result<Option<ChildStdout>, &'static str> {
+    fn spawn(&mut self, id: &str, mut command: Command) -> Result<(), &'static str> {
         if self.is_cancelled(id) {
             return Err("download_cancelled");
         }
@@ -64,10 +60,9 @@ impl TaskControl {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command.spawn().map_err(|_| "yt_dlp_unavailable")?;
-        let stdout = child.stdout.take();
+        let child = command.spawn().map_err(|_| "yt_dlp_unavailable")?;
         self.child = Some((id.to_owned(), child));
-        Ok(stdout)
+        Ok(())
     }
 
     fn stop(&mut self) {
@@ -86,13 +81,29 @@ fn terminate_child(child: &mut Child) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            let _ = Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
+        if let Some(root) = std::env::var_os("SystemRoot")
+            && let Ok(mut killer) = Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
                 .args(["/PID", &child.id().to_string(), "/T", "/F"])
                 .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .spawn()
+        {
+            let start = Instant::now();
+            loop {
+                match killer.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if start.elapsed() < Duration::from_secs(2) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => {
+                        let _ = killer.kill();
+                        let _ = killer.wait();
+                        break;
+                    }
+                }
+            }
         }
     }
     let _ = child.kill();
@@ -167,6 +178,8 @@ pub(crate) struct DownloadRequest {
     #[serde(default)]
     exact_height: bool,
     format: String,
+    #[serde(default)]
+    format_id: Option<String>,
 }
 
 struct MediaOptions {
@@ -174,6 +187,50 @@ struct MediaOptions {
     height: String,
     video: bool,
     format: String,
+    format_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DownloadOptions {
+    #[serde(default)]
+    speed_limit_mb: Option<u8>,
+    #[serde(default)]
+    subtitles: bool,
+    #[serde(default)]
+    subtitle_languages: Option<String>,
+    #[serde(default)]
+    embed_metadata: bool,
+}
+
+impl DownloadOptions {
+    fn validate(&self) -> Result<(), &'static str> {
+        if let Some(limit) = self.speed_limit_mb
+            && !matches!(limit, 2 | 5 | 10 | 20)
+        {
+            return Err("invalid_request");
+        }
+        if let Some(languages) = &self.subtitle_languages
+            && (languages.len() > 128
+                || !languages.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'*' | b',' | b'_' | b'-')
+                }))
+        {
+            return Err("invalid_request");
+        }
+        Ok(())
+    }
+
+    fn speed_limit(&self) -> Option<String> {
+        self.speed_limit_mb.map(|limit| format!("{limit}M"))
+    }
+
+    fn subtitle_languages(&self) -> &str {
+        self.subtitle_languages
+            .as_deref()
+            .filter(|languages| !languages.is_empty())
+            .unwrap_or("all,-live_chat")
+    }
 }
 
 fn media_url(value: &str) -> Result<tauri::Url, &'static str> {
@@ -210,11 +267,25 @@ fn validate(request: &DownloadRequest) -> Result<MediaOptions, &'static str> {
     {
         return Err("invalid_request");
     }
+    let format_id = request
+        .format_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if let Some(id) = format_id
+        && (id.len() > 64
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+    {
+        return Err("invalid_request");
+    }
     Ok(MediaOptions {
         url,
         height,
         video,
         format,
+        format_id: format_id.map(str::to_owned),
     })
 }
 
@@ -246,6 +317,14 @@ fn ytdlp_command(ytdlp: &Path, url: &tauri::Url) -> Command {
     command
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct PreviewFormat {
+    id: String,
+    height: u32,
+    label: String,
+    ext: String,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct VideoPreview {
     title: Option<String>,
@@ -253,6 +332,8 @@ pub(crate) struct VideoPreview {
     duration: Option<f64>,
     #[serde(default)]
     heights: Vec<u32>,
+    #[serde(default)]
+    formats: Vec<PreviewFormat>,
 }
 
 fn read_video_preview(
@@ -279,7 +360,7 @@ fn read_video_preview(
             "--print",
             "%(.{title,thumbnail,duration})j",
             "--print",
-            "%(formats.:.{height,vcodec})j",
+            "%(formats.:.{format_id,height,vcodec,acodec,format_note,tbr,ext})j",
             "--",
         ])
         .arg(url.as_str())
@@ -324,8 +405,18 @@ fn read_video_preview(
     output.rewind().map_err(|_| "preview_unavailable")?;
     #[derive(Deserialize)]
     struct Format {
+        format_id: Option<String>,
         height: Option<u32>,
         vcodec: Option<String>,
+        acodec: Option<String>,
+        format_note: Option<String>,
+        tbr: Option<f64>,
+        ext: Option<String>,
+    }
+    struct Candidate {
+        format: PreviewFormat,
+        bitrate: f64,
+        note: String,
     }
     let mut text = String::new();
     output
@@ -340,13 +431,61 @@ fn read_video_preview(
         .next()
         .and_then(|line| serde_json::from_str::<Vec<Format>>(line).ok())
     {
-        preview.heights = formats
+        let mut candidates: Vec<Candidate> = formats
             .into_iter()
-            .filter(|format| format.vcodec.as_deref() != Some("none"))
-            .filter_map(|format| format.height.filter(|height| (1..=16384).contains(height)))
+            // Video-only formats pair with the best audio; combined formats stay out of the
+            // exact pick and remain available through the height fallback.
+            .filter(|format| {
+                format.vcodec.as_deref() != Some("none") && format.acodec.as_deref() == Some("none")
+            })
+            .filter_map(|format| {
+                let id = format.format_id?;
+                if id.is_empty() || id.len() > 64 {
+                    return None;
+                }
+                let height = format
+                    .height
+                    .filter(|height| (1..=16384).contains(height))?;
+                let note = format
+                    .format_note
+                    .map(|note| note.trim().to_string())
+                    .filter(|note| !note.is_empty());
+                let label = note.clone().unwrap_or_else(|| format!("{height}p"));
+                Some(Candidate {
+                    format: PreviewFormat {
+                        id,
+                        height,
+                        label,
+                        ext: format.ext.unwrap_or_default(),
+                    },
+                    bitrate: format.tbr.unwrap_or_default(),
+                    note: note.unwrap_or_default(),
+                })
+            })
             .collect();
-        preview.heights.sort_unstable_by(|a, b| b.cmp(a));
-        preview.heights.dedup();
+        candidates.sort_by(|a, b| {
+            b.format
+                .height
+                .cmp(&a.format.height)
+                .then(b.bitrate.total_cmp(&a.bitrate))
+        });
+        let mut seen = HashSet::new();
+        for candidate in candidates {
+            if preview.formats.len() >= 64 {
+                break;
+            }
+            // Candidates are sorted by bitrate, so the first entry for a height keeps the
+            // highest-bitrate variant (Bilibili's VIP 1080P high bitrate shares a height with 1080P).
+            if seen.insert((candidate.format.height, candidate.note)) {
+                preview.formats.push(candidate.format);
+            }
+        }
+        preview.heights = {
+            let mut heights: Vec<u32> =
+                preview.formats.iter().map(|format| format.height).collect();
+            heights.dedup();
+            heights
+        };
     }
     preview.thumbnail = preview.thumbnail.as_deref().and_then(|value| {
         let mut thumbnail = media_url(value).ok()?;
@@ -394,6 +533,7 @@ fn build_command(
     destination: &Path,
     options: &MediaOptions,
     proxy: &crate::network::ProxySettings,
+    download_options: &DownloadOptions,
     auth_path: &Path,
 ) -> Result<(Command, Option<tempfile::NamedTempFile>), &'static str> {
     let MediaOptions {
@@ -401,6 +541,7 @@ fn build_command(
         height,
         video,
         format,
+        format_id,
     } = options;
     if ffmpeg.is_none() && (!video || format == "mkv") {
         return Err("ffmpeg_required");
@@ -437,16 +578,40 @@ fn build_command(
     ])
     .arg("-P")
     .arg(destination);
+    if let Some(limit) = download_options.speed_limit() {
+        cmd.args(["--limit-rate", &limit]);
+    }
+    // Subtitles and embedded metadata need FFmpeg to remux the output.
+    if ffmpeg.is_some() {
+        if download_options.subtitles {
+            cmd.args([
+                "--write-subs",
+                "--write-auto-subs",
+                "--embed-subs",
+                "--sub-langs",
+                download_options.subtitle_languages(),
+            ]);
+        }
+        if download_options.embed_metadata {
+            cmd.args(["--embed-metadata", "--embed-thumbnail", "--embed-chapters"]);
+        }
+    }
     if let Some(ffmpeg) = ffmpeg {
         cmd.arg("--ffmpeg-location")
             .arg(ffmpeg.parent().unwrap_or(ffmpeg));
         if *video {
-            let selector = match format.as_str() {
-                "mp4" => format!(
-                    "bv{height}[ext=mp4]+ba[ext=m4a]/b{height}[ext=mp4]/bv{height}+ba/b{height}"
-                ),
-                "webm" => format!("bv{height}[ext=webm]+ba[ext=webm]/b{height}[ext=webm]"),
-                _ => format!("bv{height}+ba/b{height}"),
+            let selector = if let Some(id) = format_id {
+                // An exact pick (for example Bilibili's high-bitrate 1080P) plus the best audio,
+                // with height-based fallbacks if that format is no longer offered.
+                format!("{id}+ba/{id}/bv{height}+ba/b{height}")
+            } else {
+                match format.as_str() {
+                    "mp4" => format!(
+                        "bv{height}[ext=mp4]+ba[ext=m4a]/b{height}[ext=mp4]/bv{height}+ba/b{height}"
+                    ),
+                    "webm" => format!("bv{height}[ext=webm]+ba[ext=webm]/b{height}[ext=webm]"),
+                    _ => format!("bv{height}+ba/b{height}"),
+                }
             };
             cmd.args([
                 "-f",
@@ -487,6 +652,8 @@ pub(crate) enum TaskEvent {
     Completed {
         id: String,
         path: PathBuf,
+        #[serde(rename = "outputAvailable")]
+        output_available: bool,
         height: Option<u32>,
     },
     Failed {
@@ -527,6 +694,9 @@ fn overall_percent(track: usize, total: usize, percent: u8) -> u8 {
 
 fn confirmed_output(line: &str, destination: &Path, format: &str) -> Option<PathBuf> {
     let file: String = serde_json::from_str(line.strip_prefix(FILE_PREFIX)?).ok()?;
+    if !fs::symlink_metadata(&file).ok()?.is_file() {
+        return None;
+    }
     let full_path = fs::canonicalize(file).ok()?;
     if full_path.parent()? != destination
         || !full_path.is_file()
@@ -588,19 +758,42 @@ fn classify_failure(stderr: &str) -> &'static str {
 }
 
 fn run_process(
+    cmd: Command,
+    destination: &Path,
+    format: &str,
+    task_id: &str,
+    control: &Mutex<TaskControl>,
+    progress: impl FnMut(u8),
+) -> Result<(PathBuf, Option<u32>), &'static str> {
+    run_process_with_timeout(
+        cmd,
+        destination,
+        format,
+        task_id,
+        control,
+        progress,
+        Duration::from_secs(15 * 60),
+    )
+}
+
+fn run_process_with_timeout(
     mut cmd: Command,
     destination: &Path,
     format: &str,
     task_id: &str,
     control: &Mutex<TaskControl>,
     mut progress: impl FnMut(u8),
+    idle_timeout: Duration,
 ) -> Result<(PathBuf, Option<u32>), &'static str> {
-    // A separate file drains stderr without blocking stdout. Only read its tail for classification.
+    // Read a regular file with an independent cursor: neither silence nor an inherited
+    // stdout handle can block cancellation or waiting for the direct child.
+    let stdout = tempfile::NamedTempFile::new().map_err(|_| "output_unavailable")?;
+    let mut reader = stdout.reopen().map_err(|_| "output_unavailable")?;
     let mut stderr = tempfile::tempfile().map_err(|_| "output_unavailable")?;
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(stdout.reopen().map_err(|_| "output_unavailable")?)
         .stderr(stderr.try_clone().map_err(|_| "output_unavailable")?);
-    let stdout = control
+    control
         .lock()
         .map_err(|_| "download_failed")?
         .spawn(task_id, cmd)?;
@@ -610,76 +803,126 @@ fn run_process(
     let mut total_tracks = 1;
     let mut current_track = 0;
     let mut last_destination = String::new();
-    if let Some(stdout) = stdout {
-        let mut reader = BufReader::new(stdout);
-        loop {
-            let mut line = Vec::new();
-            let read = reader.by_ref().take(16 * 1024).read_until(b'\n', &mut line);
-            match read {
-                Ok(0) => break,
-                Err(_) => {
-                    control.lock().map_err(|_| "download_failed")?.stop();
-                    return Err("download_failed");
-                }
-                _ => {}
-            }
-            if !line.ends_with(b"\n") && line.len() == 16 * 1024 {
-                let _ = reader.skip_until(b'\n');
-                continue;
-            }
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end();
-            if let Some(count) = selected_format_count(line) {
-                total_tracks = count;
-            } else if let Some(path) = line.strip_prefix(DESTINATION_PREFIX) {
-                // A separate destination marks the next merged track, e.g. video then audio.
-                if path != last_destination {
-                    last_destination = path.to_owned();
-                    current_track += 1;
-                    total_tracks = total_tracks.max(current_track);
-                }
-            } else if let Some(percent) = progress_percent(line) {
-                let percent = overall_percent(current_track, total_tracks, percent);
-                if percent > previous {
-                    previous = percent;
-                    progress(percent);
-                }
-            } else if let Some(path) = confirmed_output(line, destination, format) {
-                output = Some(path);
-            } else if let Some(value) = line.strip_prefix(HEIGHT_PREFIX) {
-                height = serde_json::from_str::<u32>(value)
-                    .ok()
-                    .filter(|value| (1..=16384).contains(value));
-            }
-        }
-    }
+    let mut last_activity = Instant::now();
+    let mut stderr_size = 0;
+    let mut exited = None;
+    let mut read_total = 0;
+    let mut line = Vec::new();
+    let mut discard_line = false;
+    let mut buffer = [0; 8192];
     loop {
         {
             let mut state = control.lock().map_err(|_| "download_failed")?;
             if state.is_cancelled(task_id) {
                 return Err("download_cancelled");
             }
-            let (_, child) = state.child.as_mut().ok_or("download_failed")?;
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    state.child = None;
-                    if (status.success() || status.code() == Some(101))
-                        && let Some(path) = output
-                    {
-                        // Commit success under the cancellation lock, before probing metadata.
-                        state.pending.remove(task_id);
-                        return Ok((path, height));
+            if exited.is_none() {
+                let (_, child) = state.child.as_mut().ok_or("download_failed")?;
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        state.child = None;
+                        let len = reader.metadata().map_err(|_| "download_failed")?.len();
+                        exited = Some((status, len));
                     }
-                    break;
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    state.stop();
-                    return Err("download_failed");
+                    Ok(None) => {}
+                    Err(_) => {
+                        state.stop();
+                        return Err("download_failed");
+                    }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let limit = match exited {
+            Some((_, len)) => len.saturating_sub(read_total).min(buffer.len() as u64) as usize,
+            None => buffer.len(),
+        };
+        let read = match reader.read(&mut buffer[..limit]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                control.lock().map_err(|_| "download_failed")?.stop();
+                return Err("download_failed");
+            }
+        };
+        read_total += read as u64;
+        let current_stderr = stderr
+            .metadata()
+            .map(|meta| meta.len())
+            .unwrap_or(stderr_size);
+        if read > 0 || current_stderr != stderr_size {
+            last_activity = Instant::now();
+            stderr_size = current_stderr;
+        }
+        let finished = read == 0 && exited.is_some();
+        // A final line without a newline remains valid, but oversized lines are skipped.
+        let suffix = finished.then_some(&b"\n"[..]);
+        for part in buffer[..read]
+            .split_inclusive(|byte| *byte == b'\n')
+            .chain(suffix)
+        {
+            if !discard_line && line.len() + part.len() <= 16 * 1024 {
+                line.extend_from_slice(part);
+            } else {
+                discard_line = true;
+            }
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            if discard_line {
+                line.clear();
+                discard_line = false;
+                continue;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end();
+            if let Some(count) = selected_format_count(text) {
+                total_tracks = count;
+            } else if let Some(path) = text.strip_prefix(DESTINATION_PREFIX) {
+                if path != last_destination {
+                    last_destination = path.to_owned();
+                    current_track += 1;
+                    total_tracks = total_tracks.max(current_track);
+                }
+            } else if let Some(percent) = progress_percent(text) {
+                let percent = overall_percent(current_track, total_tracks, percent);
+                if percent > previous {
+                    previous = percent;
+                    progress(percent);
+                }
+            } else if let Some(path) = confirmed_output(text, destination, format) {
+                output = Some(path);
+            } else if let Some(value) = text.strip_prefix(HEIGHT_PREFIX) {
+                height = serde_json::from_str::<u32>(value)
+                    .ok()
+                    .filter(|value| (1..=16384).contains(value));
+            }
+            line.clear();
+        }
+        if finished {
+            let mut state = control.lock().map_err(|_| "download_failed")?;
+            if state.is_cancelled(task_id) {
+                return Err("download_cancelled");
+            }
+            let (status, _) = exited.ok_or("download_failed")?;
+            if (status.success() || status.code() == Some(101))
+                && let Some(path) = output
+            {
+                state.pending.remove(task_id);
+                return Ok((path, height));
+            }
+            break;
+        }
+        if read == 0 {
+            if last_activity.elapsed() >= idle_timeout {
+                let mut state = control.lock().map_err(|_| "download_failed")?;
+                if state.is_cancelled(task_id) {
+                    return Err("download_cancelled");
+                }
+                state.stop();
+                return Err("download_stalled");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     let mut tail = Vec::new();
     if let Ok(len) = stderr.metadata().map(|meta| meta.len())
@@ -698,7 +941,10 @@ pub(crate) async fn run_download_queue(
     state: tauri::State<'_, crate::desktop::DesktopState>,
     requests: Vec<DownloadRequest>,
     events: Channel<TaskEvent>,
+    options: Option<DownloadOptions>,
 ) -> Result<Vec<TaskEvent>, String> {
+    let options = options.unwrap_or_default();
+    options.validate().map_err(str::to_owned)?;
     let dependencies = super::dependencies::directory(&window)?;
     if requests.is_empty() || requests.len() > MAX_TASKS {
         return Err("invalid_request".into());
@@ -718,6 +964,7 @@ pub(crate) async fn run_download_queue(
             .proxy
             .clone(),
     );
+    let download_options = options;
     let auth_path = super::download_auth::settings_path(window.app_handle())?;
     let guard = RunGuard::acquire(ids)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -749,6 +996,7 @@ pub(crate) async fn run_download_queue(
                         &destination,
                         &options,
                         &proxy,
+                        &download_options,
                         &auth_path,
                     )?;
                     let result = run_process(
@@ -790,8 +1038,14 @@ pub(crate) async fn run_download_queue(
                 result
             } {
                 Ok((path, height)) => {
-                    super::download_desktop::record_completed_output(&path);
-                    TaskEvent::Completed { id, path, height }
+                    let output_available =
+                        super::download_desktop::record_completed_output(&window, &id, &path);
+                    TaskEvent::Completed {
+                        id,
+                        path,
+                        height,
+                        output_available,
+                    }
                 }
                 Err("download_cancelled") => TaskEvent::Cancelled { id },
                 Err(error) => TaskEvent::Failed { id, error },
@@ -908,6 +1162,7 @@ mod tests {
             quality: Some("720p".into()),
             exact_height: false,
             format: "MP4".into(),
+            format_id: None,
         };
         assert!(validate(&request).is_err());
         request.url = "https://example.com/media".into();
@@ -920,6 +1175,7 @@ mod tests {
             Path::new("output"),
             &options,
             &crate::network::ProxySettings::Auto,
+            &DownloadOptions::default(),
             &auth_path,
         )
         .unwrap();
@@ -931,6 +1187,30 @@ mod tests {
         );
         request.exact_height = true;
         assert_eq!(validate(&request).unwrap().height, "[height=720]");
+        request.format_id = Some("bad id".into());
+        assert!(validate(&request).is_err());
+        request.format_id = Some("30080".into());
+        let exact = validate(&request).unwrap();
+        let exact_args: Vec<_> = build_command(
+            Path::new("yt-dlp"),
+            Some(Path::new("ffmpeg")),
+            Path::new("output"),
+            &exact,
+            &crate::network::ProxySettings::Auto,
+            &DownloadOptions::default(),
+            &auth_path,
+        )
+        .unwrap()
+        .0
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            exact_args
+                .iter()
+                .any(|arg| arg == "30080+ba/30080/bv[height=720]+ba/b[height=720]")
+        );
+        request.format_id = None;
         request.quality = Some("best".into());
         assert!(validate(&request).is_err());
         request.exact_height = false;
@@ -945,6 +1225,7 @@ mod tests {
                 Path::new("output"),
                 &audio,
                 &crate::network::ProxySettings::Auto,
+                &DownloadOptions::default(),
                 &auth_path,
             )
             .unwrap_err(),
@@ -977,6 +1258,7 @@ mod tests {
             quality: Some("best".into()),
             exact_height: false,
             format: "mp4".into(),
+            format_id: None,
         })
         .unwrap();
         let command = || {
@@ -986,6 +1268,7 @@ mod tests {
                 dir.path(),
                 &options,
                 &crate::network::ProxySettings::Auto,
+                &DownloadOptions::default(),
                 &auth_path,
             )
             .unwrap()
@@ -1000,6 +1283,67 @@ mod tests {
         assert!(!next.get_args().any(|arg| arg == "--cookies"));
     }
 
+    #[test]
+    fn download_options_are_validated_and_applied() {
+        assert!(
+            DownloadOptions {
+                speed_limit_mb: Some(3),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DownloadOptions {
+                subtitle_languages: Some("zh.*;rm".into()),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(DownloadOptions::default().validate().is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let options = validate(&DownloadRequest {
+            id: "options".into(),
+            url: "https://example.com/media".into(),
+            quality: Some("720p".into()),
+            exact_height: false,
+            format: "mp4".into(),
+            format_id: None,
+        })
+        .unwrap();
+        let download_options = DownloadOptions {
+            speed_limit_mb: Some(5),
+            subtitles: true,
+            subtitle_languages: Some("zh.*,en.*".into()),
+            embed_metadata: true,
+        };
+        let command = build_command(
+            Path::new("yt-dlp"),
+            Some(Path::new("/opt/ffmpeg")),
+            dir.path(),
+            &options,
+            &crate::network::ProxySettings::Auto,
+            &download_options,
+            &auth_path,
+        )
+        .unwrap()
+        .0;
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["--limit-rate", "5M"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--sub-langs", "zh.*,en.*"])
+        );
+        assert!(args.iter().any(|arg| arg == "--embed-subs"));
+        assert!(args.iter().any(|arg| arg == "--embed-metadata"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn preview_reads_json_and_upgrades_bilibili_cover() {
@@ -1011,7 +1355,7 @@ mod tests {
             &extractor,
             r#"#!/bin/sh
 printf '%s\n' '{"title":"标题 | 视频","thumbnail":"http://i0.hdslb.com/cover.jpg","duration":126.315}'
-printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"height":1080,"vcodec":"h264"},{"height":2000,"vcodec":"none"}]'
+printf '%s\n' '[{"format_id":"30064","height":720,"vcodec":"h264","acodec":"none","format_note":"720P","tbr":1519,"ext":"mp4"},{"format_id":"100026","height":1080,"vcodec":"av1","acodec":"none","format_note":"1080P","tbr":1355,"ext":"mp4"},{"format_id":"30080","height":1080,"vcodec":"h264","acodec":"none","format_note":"1080P 高码率","tbr":2277,"ext":"mp4"},{"format_id":"30080","height":1080,"vcodec":"h264","acodec":"none","format_note":"1080P 高码率","tbr":2277,"ext":"mp4"},{"format_id":"18","height":360,"vcodec":"h264","acodec":"aac","format_note":"360P","tbr":600,"ext":"mp4"},{"format_id":"a","height":2000,"vcodec":"none","acodec":"aac","ext":"m4a"}]'
 "#,
         )
         .unwrap();
@@ -1031,6 +1375,19 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
         );
         assert_eq!(preview.duration, Some(126.315));
         assert_eq!(preview.heights, [1080, 720]);
+        let labels: Vec<_> = preview
+            .formats
+            .iter()
+            .map(|format| (format.height, format.label.as_str(), format.id.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (1080, "1080P 高码率", "30080"),
+                (1080, "1080P", "100026"),
+                (720, "720P", "30064")
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -1062,6 +1419,73 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
             assert_eq!(worker.join().unwrap(), Err("download_cancelled"));
             assert!(start.elapsed() < Duration::from_secs(3));
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_process_is_reaped_and_next_task_can_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().canonicalize().unwrap();
+        let control = Mutex::new(TaskControl {
+            pending: ["stalled".to_owned(), "next".to_owned()].into(),
+            ..Default::default()
+        });
+        let mut stalled = Command::new("/bin/sh");
+        stalled.args(["-c", "printf QT_PROGRESS:; sleep 5 & wait"]);
+        assert_eq!(
+            run_process_with_timeout(
+                stalled,
+                &destination,
+                "mp4",
+                "stalled",
+                &control,
+                |_| {},
+                Duration::from_millis(100)
+            ),
+            Err("download_stalled")
+        );
+        assert!(control.lock().unwrap().child.is_none());
+        assert!(!control.lock().unwrap().is_cancelled("next"));
+
+        let path = destination.join("next.mp4");
+        fs::write(&path, b"fixture").unwrap();
+        let marker = format!("QT_FILE:{}", serde_json::to_string(&path).unwrap());
+        let mut next = Command::new("/bin/sh");
+        next.args(["-c", "printf '%s' \"$1\"", "fixture"])
+            .arg(marker);
+        assert_eq!(
+            run_process(next, &destination, "mp4", "next", &control, |_| {}),
+            Ok((path, None))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_child_exit_does_not_wait_for_inherited_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 3 & exit 1"]);
+        let start = Instant::now();
+        let control = Mutex::new(TaskControl::default());
+        assert_eq!(
+            run_process(command, dir.path(), "mp4", "fixture", &control, |_| {}),
+            Err("download_failed")
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(control.lock().unwrap().child.is_none());
+    }
+
+    #[test]
+    fn completed_event_reports_index_availability_separately_from_live_path() {
+        let event = TaskEvent::Completed {
+            id: "fixture".into(),
+            path: PathBuf::from("video.mp4"),
+            output_available: false,
+            height: None,
+        };
+        let payload = serde_json::to_value(event).unwrap();
+        assert_eq!(payload["outputAvailable"], false);
+        assert_eq!(payload["path"], "video.mp4");
     }
 
     #[cfg(unix)]

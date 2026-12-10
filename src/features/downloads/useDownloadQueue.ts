@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetState
 import { invoke } from "@tauri-apps/api/core";
 import {
   canChangeResolution,
+  canOpenTaskFolder,
   canRemoveTask,
   isRunnable,
   summarizeQueue,
@@ -62,10 +63,20 @@ export function useDownloadQueue({ queue, setQueue, downloading }: UseDownloadQu
 
   const removeTask = useCallback((id: string) => removeTasks([id]), [removeTasks]);
 
-  const changeResolution = useCallback((id: string, height: number | undefined) => {
-    setQueue((current) => current.map((task) => task.id === id && canChangeResolution(task) && (height === undefined || task.heights?.includes(height))
-      ? { ...task, selectedHeight: height } : task));
+  const changeResolution = useCallback((id: string, height: number | undefined, formatId?: string) => {
+    setQueue((current) => current.map((task) => task.id === id && canChangeResolution(task)
+      && (height === undefined || task.heights?.includes(height))
+      && (formatId === undefined || task.formats?.some((format) => format.id === formatId))
+      ? { ...task, selectedHeight: height, selectedFormatId: formatId } : task));
   }, [setQueue]);
+
+  const replaceLink = useCallback((id: string, url: URL) => {
+    if (queue.some((task) => task.id !== id && task.url === url.href)) return false;
+    setQueue((current) => current.map((task) => task.id === id && task.needsLink && task.status !== "completed"
+      ? { ...task, url: url.href, host: url.hostname, needsLink: undefined, status: "waiting", error: undefined }
+      : task));
+    return true;
+  }, [queue, setQueue]);
 
   const retryPreview = useCallback((id: string) => {
     setQueue((current) => current.map((task) => task.id === id && canChangeResolution(task)
@@ -79,15 +90,17 @@ export function useDownloadQueue({ queue, setQueue, downloading }: UseDownloadQu
         previewResolved: false,
         previewRevision: (task.previewRevision ?? 0) + 1,
         heights: undefined,
+        formats: undefined,
         // The old list is gone, so a manual pick can no longer be honored.
         selectedHeight: undefined,
+        selectedFormatId: undefined,
       } : task));
   }, [setQueue]);
 
   const openFolder = useCallback((task: DownloadTask) => {
-    if (!task.outputPath) return;
+    if (!canOpenTaskFolder(task)) return;
     setFolderError(undefined);
-    void invoke("open_download_folder", { path: task.outputPath }).catch(() => setFolderError(task.id));
+    void invoke("open_download_folder", { id: task.id }).catch(() => setFolderError(task.id));
   }, []);
 
   const cancelTask = useCallback(async (id: string) => {
@@ -143,6 +156,7 @@ export function useDownloadQueue({ queue, setQueue, downloading }: UseDownloadQu
     removeTask,
     changeResolution,
     retryPreview,
+    replaceLink,
     invalidatePreviews,
     openFolder,
     cancelTask,

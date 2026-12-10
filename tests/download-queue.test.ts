@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  acceptDownloadEvents,
   canChangeResolution,
   canRemoveTask,
   createTask,
@@ -99,6 +100,17 @@ test("summarizeQueue counts every status and keeps runnable tasks out of termina
   expect(summary.counts).toEqual({ all: 6, waiting: 2, running: 1, completed: 1, failed: 1, cancelled: 1 });
   expect(summary.visibleTasks.map(({ id }) => id)).toEqual(["a", "b", "c", "d", "e", "f"]);
   expect(summary.runnable).toBe(4);
+});
+
+test("a download batch rejects late progress and duplicate terminal results", () => {
+  const accept = acceptDownloadEvents(new Set(["a", "b"]));
+  expect(accept({ id: "unknown", status: "running" })).toBe(false);
+  expect(accept({ id: "a", status: "running" })).toBe(true);
+  expect(accept({ id: "a", status: "completed" })).toBe(true);
+  expect(accept({ id: "a", status: "running" })).toBe(false);
+  expect(accept({ id: "a", status: "completed" })).toBe(false);
+  expect(accept({ id: "b", status: "cancelled" })).toBe(true);
+  expect(accept({ id: "b", status: "failed" })).toBe(false);
 });
 
 test("summarizeQueue filters visible tasks without changing the totals", () => {

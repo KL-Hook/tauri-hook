@@ -8,12 +8,15 @@ import type {
   SystemStatus,
   YtdlpStatus,
 } from "./types";
+import { signatureUnavailableError } from "./messages";
 
 /** Dependency source selection plus yt-dlp and FFmpeg operations for the dependencies page. */
 export function useDependencies(native: boolean) {
   const [ffmpegBusy, setFfmpegBusy] = useState(false);
   const [ffmpegProgress, setFfmpegProgress] = useState<InstallProgress>();
   const [ffmpegError, setFfmpegError] = useState<string>();
+  const [checkingFfmpegUpdate, setCheckingFfmpegUpdate] = useState(false);
+  const [ffmpegUpdate, setFfmpegUpdate] = useState<boolean>();
   const [sources, setSources] = useState<Partial<Record<Dependency, SystemStatus>>>({});
   const [sourceError, setSourceError] = useState<Partial<Record<Dependency, boolean>>>({});
   const [sourceBusy, setSourceBusy] = useState(false);
@@ -92,7 +95,11 @@ export function useDependencies(native: boolean) {
     try {
       setLatestVersion(await invoke<string>("check_ytdlp_stable_update"));
     } catch (reason) {
-      setUpdateError(typeof reason === "string" ? reason : "");
+      if (reason === signatureUnavailableError) {
+        setUpdateError(reason);
+      } else {
+        setUpdateError(typeof reason === "string" ? reason : "");
+      }
     } finally {
       setCheckingUpdate(false);
     }
@@ -131,6 +138,18 @@ export function useDependencies(native: boolean) {
     }
   }
 
+  async function checkFfmpegUpdate() {
+    setCheckingFfmpegUpdate(true);
+    setFfmpegError(undefined);
+    try {
+      setFfmpegUpdate(await invoke<boolean>("check_ffmpeg_update"));
+    } catch (reason) {
+      setFfmpegError(typeof reason === "string" ? reason : "");
+    } finally {
+      setCheckingFfmpegUpdate(false);
+    }
+  }
+
   async function installFfmpeg(fallback: string) {
     setFfmpegBusy(true);
     setFfmpegError(undefined);
@@ -138,6 +157,7 @@ export function useDependencies(native: boolean) {
     try {
       const status = await invoke<SystemStatus>("install_ffmpeg", { progress });
       setSources((previous) => ({ ...previous, ffmpeg: status }));
+      setFfmpegUpdate(false);
     } catch (reason) {
       setFfmpegError(typeof reason === "string" ? reason : fallback);
     } finally {
@@ -163,9 +183,12 @@ export function useDependencies(native: boolean) {
     ffmpegBusy,
     ffmpegProgress,
     ffmpegError,
+    checkingFfmpegUpdate,
+    ffmpegUpdate,
     refreshSource,
     refreshDependency,
     checkUpdate,
+    checkFfmpegUpdate,
     run,
     installFfmpeg,
   };

@@ -12,10 +12,8 @@ mod window_size;
 
 use desktop::{DesktopSettings, DesktopState};
 use std::{fs, sync::Mutex};
-use tauri::{
-    AppHandle, Manager, RunEvent, WebviewWindow, WebviewWindowBuilder, WindowEvent,
-};
-use tray::{build_tray, TrayMenu};
+use tauri::{AppHandle, Manager, RunEvent, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tray::{TrayMenu, build_tray};
 use window_size::SavedWindowSize;
 
 fn require_main(window: &WebviewWindow) -> Result<(), String> {
@@ -71,6 +69,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .app_name("QT-Hook")
@@ -203,6 +202,7 @@ pub fn run() {
             dependencies::set_dependency_source,
             dependencies::install_ytdlp_stable,
             ffmpeg::install_ffmpeg,
+            ffmpeg::check_ffmpeg_update,
             dependencies::set_ytdlp_channel,
             desktop::desktop_settings,
             desktop::save_desktop_settings,

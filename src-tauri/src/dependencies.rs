@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::process::{Command, Stdio};
 use std::{
     fs,
@@ -132,170 +131,6 @@ fn save_channel(dir: &Path, selected: Channel) -> Result<(), String> {
     Ok(())
 }
 
-fn asset_name() -> Result<&'static str, String> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") if cfg!(target_env = "gnu") => Ok("yt-dlp_linux"),
-        ("linux", "aarch64") if cfg!(target_env = "gnu") => Ok("yt-dlp_linux_aarch64"),
-        ("windows", "x86_64") => Ok("yt-dlp.exe"),
-        ("macos", "x86_64" | "aarch64") => Ok("yt-dlp_macos"),
-        _ => Err("Stable yt-dlp is unavailable for this platform".into()),
-    }
-}
-
-#[derive(Serialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-pub(crate) enum InstallProgress {
-    Downloading { percent: u8 },
-    DownloadingUnknown,
-    Verifying,
-    Extracting,
-}
-
-const MAX_SIZE: u64 = 100 * 1024 * 1024;
-const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases";
-
-struct StableRelease {
-    tag: String,
-    digest: String,
-    size: Option<u64>,
-}
-
-async fn api_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
-    let release = crate::release::latest(client, "yt-dlp/yt-dlp", "GitHub release API").await?;
-    if !crate::release::valid_version_tag(&release.tag_name) {
-        return Err("Invalid yt-dlp release tag".into());
-    }
-    let asset = release
-        .assets
-        .iter()
-        .find(|asset| asset.name == name && (1..=MAX_SIZE).contains(&asset.size))
-        .ok_or("Missing yt-dlp release asset")?;
-    let size = asset.size;
-    let digest = crate::release::asset_digest(asset).ok_or("Missing valid SHA-256 digest")?;
-    Ok(StableRelease {
-        tag: release.tag_name,
-        digest,
-        size: Some(size),
-    })
-}
-
-async fn page_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
-    let (tag, digest) = crate::release::release_checksum(
-        client,
-        RELEASES,
-        "SHA2-256SUMS",
-        name,
-        crate::release::valid_version_tag,
-    )
-    .await?;
-    Ok(StableRelease {
-        tag,
-        digest: digest.ok_or("GitHub release has no valid checksum for this yt-dlp asset")?,
-        size: None,
-    })
-}
-
-fn release_client(proxy: crate::network::ProxySettings) -> Result<reqwest::Client, String> {
-    let builder = reqwest::Client::builder()
-        .user_agent("QT-Hook")
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .https_only(true);
-    super::network::apply_proxy(builder, proxy)
-        .map_err(|_| "Invalid yt-dlp download proxy")?
-        .build()
-        .map_err(disk_error)
-}
-
-async fn latest_release(client: &reqwest::Client, name: &str) -> Result<StableRelease, String> {
-    match api_release(client, name).await {
-        Ok(release) => Ok(release),
-        Err(api_error) => page_release(client, name)
-            .await
-            .map_err(|page_error| format!("{api_error} · {page_error}")),
-    }
-}
-
-async fn install(
-    dir: PathBuf,
-    progress: IpcChannel<InstallProgress>,
-    proxy: crate::network::ProxySettings,
-) -> Result<YtdlpStatus, String> {
-    let name = asset_name()?;
-    let client = release_client(proxy)?;
-    let release = latest_release(&client, name).await?;
-    let _ = progress.send(InstallProgress::DownloadingUnknown);
-    let tag = release.tag;
-    let mut response = crate::release::request(
-        client.get(format!("{RELEASES}/download/{tag}/{name}")),
-        "GitHub yt-dlp download",
-    )
-    .await?;
-    let expected_size = release.size.or(response.content_length());
-    if expected_size.is_some_and(|size| !(1..=MAX_SIZE).contains(&size)) {
-        return Err("Unexpected yt-dlp download size".into());
-    }
-    let mut data = Vec::with_capacity(expected_size.unwrap_or_default() as usize);
-    let mut hash = Sha256::new();
-    let mut percent = 0;
-    if expected_size.is_some() {
-        let _ = progress.send(InstallProgress::Downloading { percent });
-    }
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("GitHub yt-dlp download: {}", error.without_url()))?
-    {
-        if (data.len() + chunk.len()) as u64 > expected_size.unwrap_or(MAX_SIZE) {
-            return Err("Unexpected yt-dlp download size".into());
-        }
-        hash.update(&chunk);
-        data.extend_from_slice(&chunk);
-        if let Some(size) = expected_size {
-            let next = (data.len() as u64 * 100 / size) as u8;
-            if next != percent {
-                percent = next;
-                let _ = progress.send(InstallProgress::Downloading { percent });
-            }
-        }
-    }
-    let _ = progress.send(InstallProgress::Verifying);
-    let actual = crate::release::hex_digest(hash);
-    if expected_size.is_some_and(|size| data.len() as u64 != size) {
-        return Err("Unexpected yt-dlp download size".into());
-    }
-    if !actual.eq_ignore_ascii_case(&release.digest) {
-        return Err("yt-dlp SHA-256 verification failed".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || commit_stable(&dir, &data, &tag))
-        .await
-        .map_err(disk_error)?
-}
-
-fn commit_stable(dir: &Path, data: &[u8], tag: &str) -> Result<YtdlpStatus, String> {
-    fs::create_dir_all(dir).map_err(disk_error)?;
-    let mut file = tempfile::Builder::new()
-        .suffix(if cfg!(windows) { ".exe" } else { "" })
-        .tempfile_in(dir)
-        .map_err(disk_error)?;
-    file.write_all(data).map_err(disk_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(disk_error)?;
-    }
-    // Close the writable handle before starting the executable.
-    let path = file.into_temp_path();
-    if !matches!(probe(&path), BundledYtdlpStatus::Ready { version } if version == tag) {
-        return Err("Downloaded yt-dlp failed its version check".into());
-    }
-    path.persist(dir.join(NAME)).map_err(disk_error)?;
-    save_channel(dir, Channel::Stable)?;
-    Ok(status(dir))
-}
-
 #[tauri::command]
 pub(crate) async fn get_ytdlp_status(window: WebviewWindow) -> Result<YtdlpStatus, String> {
     let dir = directory(&window)?;
@@ -305,27 +140,19 @@ pub(crate) async fn get_ytdlp_status(window: WebviewWindow) -> Result<YtdlpStatu
 }
 
 #[tauri::command]
-pub(crate) async fn check_ytdlp_stable_update(
-    window: WebviewWindow,
-    state: tauri::State<'_, crate::desktop::DesktopState>,
-) -> Result<String, String> {
+pub(crate) async fn check_ytdlp_stable_update(window: WebviewWindow) -> Result<String, String> {
     super::require_main(&window)?;
-    let proxy = state.settings.lock().map_err(disk_error)?.proxy.clone();
-    let name = asset_name()?;
-    let client = release_client(proxy)?;
-    Ok(latest_release(&client, name).await?.tag)
+    crate::release::reject_unsigned_online_operation()
 }
 
 #[tauri::command]
 pub(crate) async fn install_ytdlp_stable(
     window: WebviewWindow,
-    state: tauri::State<'_, crate::desktop::DesktopState>,
-    progress: IpcChannel<InstallProgress>,
+    progress: IpcChannel<()>,
 ) -> Result<YtdlpStatus, String> {
-    let dir = directory(&window)?;
-    let _mutation = Mutation::start()?;
-    let proxy = state.settings.lock().map_err(disk_error)?.proxy.clone();
-    install(dir, progress, proxy).await
+    super::require_main(&window)?;
+    drop(progress);
+    crate::release::reject_unsigned_online_operation()
 }
 
 #[tauri::command]
@@ -356,20 +183,6 @@ pub(crate) async fn set_ytdlp_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[ignore = "downloads the official yt-dlp release from GitHub"]
-    fn live_install_probe() {
-        let dir = tempfile::tempdir().unwrap();
-        let progress = IpcChannel::new(|_| Ok(()));
-        let status = tauri::async_runtime::block_on(install(
-            dir.path().to_owned(),
-            progress,
-            crate::network::ProxySettings::Auto,
-        ))
-        .unwrap();
-        assert!(matches!(status.stable, BundledYtdlpStatus::Ready { .. }));
-    }
 
     #[test]
     fn channel_defaults_to_bundled_and_persists_changes() {
@@ -427,14 +240,21 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn invalid_stable_binary_does_not_replace_existing_binary() {
+    fn previously_installed_stable_is_still_resolved() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let destination = dir.path().join(NAME);
-        fs::write(&destination, b"previous").unwrap();
-        assert!(commit_stable(dir.path(), b"invalid", "2026.12.06").is_err());
-        assert_eq!(fs::read(destination).unwrap(), b"previous");
-        assert!(matches!(channel(dir.path()), Channel::Bundled));
+        let installed = dir.path().join(NAME);
+        fs::write(&installed, b"#!/bin/sh\nprintf '2026.12.06\\n'\n").unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+        save_channel(dir.path(), Channel::Stable).unwrap();
+
+        assert!(matches!(
+            status(dir.path()).stable,
+            BundledYtdlpStatus::Ready { .. }
+        ));
+        assert_eq!(download_ytdlp(dir.path()), Ok(installed));
     }
 }
 
@@ -649,11 +469,7 @@ fn ffmpeg_sources(preferred: Source) -> &'static [Source] {
     }
 }
 
-pub(super) fn select_managed_ffmpeg(dir: &Path) -> Result<(), String> {
-    install_source_file(dir, Dependency::Ffmpeg.source_file(), "managed")
-}
-
-pub(super) fn install_source_file(dir: &Path, name: &str, value: &str) -> Result<(), String> {
+fn install_source_file(dir: &Path, name: &str, value: &str) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(disk_error)?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(disk_error)?;
     file.write_all(value.as_bytes()).map_err(disk_error)?;

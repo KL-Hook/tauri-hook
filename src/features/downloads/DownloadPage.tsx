@@ -57,7 +57,8 @@ export function DownloadPage({ language, active, queue, setQueue, downloading, o
                 actionError={task.submitted && downloads.cancelError === task.id ? labels.cancelErrorText
                   : downloads.folderError === task.id ? labels.folderError : undefined}
                 onSelect={downloads.selectTask} onResolution={downloads.changeResolution} onRetryPreview={downloads.retryPreview}
-                onAuth={openAuth} onOpenFolder={downloads.openFolder} onCancel={downloads.cancelTask} onRemove={downloads.removeTask} />
+                onAuth={openAuth} onOpenFolder={downloads.openFolder} onReplaceLink={task.needsLink ? downloads.replaceLink : undefined}
+                onCancel={downloads.cancelTask} onRemove={downloads.removeTask} />
             ))}
           </DownloadQueue>
         </div>

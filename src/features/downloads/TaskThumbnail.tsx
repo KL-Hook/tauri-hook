@@ -1,36 +1,35 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FileVideo, Music2 } from "lucide-react";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
 import { youtubeCovers, youtubeVideoId } from "./media";
+import { subscribeToNativeCover, whenThumbnailVisible } from "./nativeThumbnail";
 import type { DownloadTask } from "./queue";
 
 export function TaskThumbnail({ task }: { task: DownloadTask }) {
+  const videoId = youtubeVideoId(task.url);
+  return <Thumbnail key={JSON.stringify([task.id, videoId ?? task.url])} task={task} videoId={videoId} />;
+}
+
+function Thumbnail({ task, videoId }: { task: DownloadTask; videoId?: string }) {
+  const element = useRef<HTMLDivElement>(null);
+  const nativeSubscription = useRef<() => void>(undefined);
   const [loadedCover, setLoadedCover] = useState<string>();
   const [failedCovers, setFailedCovers] = useState<string[]>([]);
   const [nativeCover, setNativeCover] = useState<string>();
-  const [requestNativeCover, setRequestNativeCover] = useState(false);
-  const videoId = youtubeVideoId(task.url);
+  const hasLoadedCover = !!loadedCover && !failedCovers.includes(loadedCover);
+  const needsNativeCover = !hasLoadedCover && (!task.thumbnail || failedCovers.includes(task.thumbnail));
+
+  useEffect(() => () => {
+    nativeSubscription.current?.();
+    nativeSubscription.current = undefined;
+  }, []);
 
   useEffect(() => {
-    if (videoId && !loadedCover && (!task.thumbnail || failedCovers.includes(task.thumbnail))) {
-      setRequestNativeCover(true);
-    }
-  }, [videoId, loadedCover, task.thumbnail, failedCovers]);
-
-  useEffect(() => {
-    if (!videoId || !isTauri() || !requestNativeCover) return;
-    let disposed = false;
-    let objectUrl: string | undefined;
-    void invoke<ArrayBuffer>("get_youtube_cover", { videoId }).then((bytes) => {
-      if (disposed) return;
-      objectUrl = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
-      setNativeCover(objectUrl);
-    }, () => {});
-    return () => {
-      disposed = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [videoId, requestNativeCover]);
+    if (!videoId || !needsNativeCover || nativeSubscription.current || !element.current || !isTauri()) return;
+    return whenThumbnailVisible(element.current, () => {
+      nativeSubscription.current = subscribeToNativeCover(videoId, setNativeCover);
+    });
+  }, [videoId, needsNativeCover]);
 
   // Keep a successfully displayed image when metadata or task state changes.
   const cover = [loadedCover, task.thumbnail, nativeCover, ...youtubeCovers(task.url)]
@@ -42,7 +41,7 @@ export function TaskThumbnail({ task }: { task: DownloadTask }) {
     duration = `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
   }
   return (
-    <div className="relative grid aspect-video w-16 @md:w-24 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted text-muted-foreground">
+    <div ref={element} className="relative grid aspect-video w-16 @md:w-24 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted text-muted-foreground">
       {cover ? (
         <img src={cover} alt="" className="size-full object-cover" loading="lazy"
           referrerPolicy="no-referrer"

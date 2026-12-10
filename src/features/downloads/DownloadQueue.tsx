@@ -30,26 +30,26 @@ export function DownloadQueue({ t, labels, counts, filter, selecting, selectable
   const allSelected = selectedIds.length > 0 && selectable.length === selectedIds.length;
   return (
     <section aria-label={t.queue} className="space-y-3">
-      <div className="flex flex-wrap items-center justify-end gap-2">
+      <div className="sticky top-0 z-10 flex items-center gap-2 bg-background/95 py-1 backdrop-blur supports-[backdrop-filter]:bg-background/85">
+        <div role="group" aria-label={t.filter} className="flex min-w-0 flex-1 gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {queueFilters.map((value) => {
+            const Icon = icons[value];
+            const label = value === "all" ? t.all : t[value];
+            return (
+              <button key={value} type="button" aria-pressed={filter === value} onClick={() => onFilter(value)} title={label}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border bg-card px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:border-primary/45 aria-pressed:bg-accent aria-pressed:text-foreground">
+                <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{label}</span>
+                <span className="shrink-0 tabular-nums">{counts[value]}</span>
+              </button>
+            );
+          })}
+        </div>
         <Button type="button" variant={selecting ? "secondary" : "outline"} size="sm" aria-pressed={selecting}
-          disabled={!counts.all && !selecting} onClick={onToggleSelection}>
+          disabled={!counts.all && !selecting} onClick={onToggleSelection} className="shrink-0">
           {selecting ? <X aria-hidden="true" /> : <ListChecks aria-hidden="true" />}
           {selecting ? labels.exitSelection : labels.select}
         </Button>
-      </div>
-      <div role="group" aria-label={t.filter} className="grid grid-cols-2 gap-1.5 @sm:grid-cols-3 @2xl:grid-cols-6">
-        {queueFilters.map((value) => {
-          const Icon = icons[value];
-          const label = value === "all" ? t.all : t[value];
-          return (
-            <button key={value} type="button" aria-pressed={filter === value} onClick={() => onFilter(value)} title={label}
-              className="flex min-w-0 items-center gap-1.5 rounded-md border bg-card px-2 py-2 text-left text-xs text-muted-foreground hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:border-primary/45 aria-pressed:bg-accent aria-pressed:text-foreground">
-              <Icon aria-hidden="true" className="size-3.5 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{label}</span>
-              <span className="shrink-0 tabular-nums">{counts[value]}</span>
-            </button>
-          );
-        })}
       </div>
       {selecting && counts[filter] > 0 && <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/45 px-3 py-2">
         <label className="flex items-center gap-2 text-xs">

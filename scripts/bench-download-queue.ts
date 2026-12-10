@@ -6,6 +6,7 @@ import {
   summarizeQueue,
   type DownloadTask,
 } from "../src/features/downloads/queue";
+import { queueSnapshotChanged } from "../src/features/downloads/storage";
 
 const statuses = ["waiting", "running", "completed", "failed", "cancelled"] as const;
 
@@ -39,23 +40,24 @@ const queue100 = makeQueue(100);
 const queue1000 = makeQueue(1000);
 const extraTask = makeQueue(1)[0];
 
-console.log(`Bun ${Bun.version}  queue sizes: 100 / 1000 tasks\n`);
+console.log(`Bun ${Bun.version} ${process.platform}/${process.arch}  queue sizes: 100 / 1000 tasks\n`);
 
 measure("summarizeQueue(100, all)", 50000, () => summarizeQueue(queue100, "all").runnable);
 measure("summarizeQueue(1000, all)", 20000, () => summarizeQueue(queue1000, "all").runnable);
-measure("summarizeQueue(1000, failed)", 20000, () => {
-  const summary = summarizeQueue(queue1000, "failed");
-  return summary.visibleTasks.length;
-});
 measure("summarizeQueue(1000, waiting)", 20000, () => {
   const summary = summarizeQueue(queue1000, "waiting");
   return summary.visibleTasks.length;
 });
-measure("update one task in 1000 (map)", 2000, () => {
-  const target = "task-500";
-  const next = queue1000.map((task) => task.id === target ? { ...task, progress: 42 } : task);
-  return next.length;
-});
+for (const queue of [queue100, queue1000]) {
+  const target = queue[Math.floor(queue.length / 2) + 1].id;
+  let progress = 0;
+  measure(`progress + persistence check (${queue.length})`, 20000, () => {
+    progress = (progress + 1) % 100;
+    const next = queue.map((task) => task.id === target ? { ...task, progress } : task);
+    return Number(queueSnapshotChanged(queue, next));
+  });
+  measure(`summarizeQueue(${queue.length}, failed)`, 20000, () => summarizeQueue(queue, "failed").visibleTasks.length);
+}
 measure("append one task to 1000", 5000, () => {
   const next = [...queue1000, extraTask];
   return next.length;

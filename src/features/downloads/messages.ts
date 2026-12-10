@@ -30,6 +30,10 @@ export function downloadLabels(language: LanguageCode) {
   };
   const downloadError = (code: string) => {
     switch (code) {
+      case "download_stalled":
+        return language === "zh-Hans" ? "下载长时间无响应，已停止。请检查网络后重试。"
+          : language === "zh-Hant" ? "下載長時間無回應，已停止。請檢查網路後重試。"
+          : "The download stopped responding. Check your connection and retry.";
       case "download_auth_browser_required":
       case "download_auth_browser_unavailable":
       case "download_auth_invalid_profile":
@@ -64,7 +68,17 @@ export function downloadLabels(language: LanguageCode) {
     showAll: "Show all tasks", desktopOnly: "You can edit the queue in this preview. Downloads and folders require the desktop app.",
     qualityLimit: "Resolution limit", autoQuality: "Automatic",
   };
-  return { ...labels, directory, cancelling, workspace, queueFull, cancelErrorText, downloadError };
+  const relink = language === "zh-Hans"
+    ? { label: "补录下载链接", save: "保存链接", invalid: "请输入有效且未重复的下载链接。" }
+    : language === "zh-Hant"
+      ? { label: "補錄下載連結", save: "儲存連結", invalid: "請輸入有效且未重複的下載連結。" }
+      : { label: "Re-enter download link", save: "Save link", invalid: "Enter a valid download link that is not already in the queue." };
+  const storageErrors = language === "zh-Hans"
+    ? { read: "无法恢复上次保存的下载队列。", write: "无法保存下载队列，重启后可能丢失修改。", cleanup: "无法清理旧版下载队列。" }
+    : language === "zh-Hant"
+      ? { read: "無法還原上次儲存的下載佇列。", write: "無法儲存下載佇列，重新啟動後可能遺失變更。", cleanup: "無法清除舊版下載佇列。" }
+      : { read: "Could not restore the previously saved download queue.", write: "Could not save the download queue. Changes may be lost after restart.", cleanup: "Could not remove the old download queue." };
+  return { ...labels, directory, cancelling, workspace, queueFull, cancelErrorText, downloadError, relink, storageErrors };
 }
 
 export type DownloadLabels = ReturnType<typeof downloadLabels>;

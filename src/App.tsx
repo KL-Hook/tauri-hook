@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "@tauri-apps/api/core";
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
@@ -8,6 +8,8 @@ import { WindowControls } from "@/features/shell/WindowControls";
 import { useAppearance } from "@/features/settings/useAppearance";
 import { useDesktopSettings } from "@/features/settings/useDesktopSettings";
 import { useDownloadRunner } from "@/features/downloads/useDownloadRunner";
+import { queueSnapshotChanged, saveQueue, type loadQueue } from "@/features/downloads/storage";
+import { downloadLabels } from "@/features/downloads/messages";
 import type { DownloadTask } from "@/features/downloads/queue";
 import { startWindowDrag } from "@/lib/window";
 import "./App.css";
@@ -16,17 +18,27 @@ const DownloadPage = lazy(() => import("@/features/downloads/DownloadPage").then
 const DependenciesPage = lazy(() => import("@/features/dependencies/DependenciesPage").then((module) => ({ default: module.DependenciesPage })));
 const SettingsPage = lazy(() => import("@/features/settings/SettingsPage").then((module) => ({ default: module.SettingsPage })));
 
-function App() {
+function App({ initialQueue }: { initialQueue: ReturnType<typeof loadQueue> }) {
   const native = isTauri();
   const [page, setPage] = useState<Page>("download");
   const [dependenciesOpened, setDependenciesOpened] = useState(false);
-  const [queue, setQueue] = useState<DownloadTask[]>([]);
+  const [queue, setQueue] = useState<DownloadTask[]>(initialQueue.queue);
+  const lastQueue = useRef(queue);
+  const [queueWriteFailed, setQueueWriteFailed] = useState(initialQueue.writeFailed);
   const appearance = useAppearance(native);
   const desktop = useDesktopSettings(native);
-  const { downloading, startDownloads } = useDownloadRunner(queue, setQueue);
+
+  useEffect(() => {
+    const changed = queueSnapshotChanged(lastQueue.current, queue);
+    lastQueue.current = queue;
+    if (changed) setQueueWriteFailed(!saveQueue(queue));
+  }, [queue]);
+
+  const { downloading, startDownloads } = useDownloadRunner(queue, setQueue, desktop.preferences, appearance.language);
   const { language, colorScheme } = appearance;
   const t = translations[language];
   const pageMessages = getDownloadMessages(language);
+  const { storageErrors } = downloadLabels(language);
 
   function changePage(nextPage: Page) {
     if (nextPage === "dependencies") setDependenciesOpened(true);
@@ -59,6 +71,9 @@ function App() {
           </h1>
           <WindowControls t={t} />
         </header>
+        {initialQueue.readFailed && <p role="alert" className="shrink-0 px-3 py-1 text-xs text-destructive">{storageErrors.read}</p>}
+        {queueWriteFailed && <p role="alert" className="shrink-0 px-3 py-1 text-xs text-destructive">{storageErrors.write}</p>}
+        {initialQueue.cleanupFailed && <p role="alert" className="shrink-0 px-3 py-1 text-xs text-destructive">{storageErrors.cleanup}</p>}
         <Suspense fallback={page === "download" && <main className="min-h-0 flex-1" aria-busy="true" />}>
           <DownloadPage language={language} active={page === "download"} queue={queue} setQueue={setQueue} downloading={downloading} onStartDownloads={startDownloads} />
         </Suspense>

@@ -11,10 +11,19 @@ export const mediaFormats: Record<MediaType, readonly string[]> = {
   audio: ["MP3", "M4A", "Opus"],
 };
 
+export type PreviewFormat = {
+  id: string;
+  height: number;
+  label: string;
+  ext?: string;
+};
+
 export type DownloadTask = {
   id: string;
   url: string;
   host: string;
+  needsLink?: boolean;
+  outputAvailable?: boolean;
   quality?: string;
   format: string;
   status?: QueueStatus;
@@ -28,7 +37,10 @@ export type DownloadTask = {
   previewNeedsAuth?: boolean;
   previewRevision?: number;
   heights?: number[];
+  formats?: PreviewFormat[];
   selectedHeight?: number;
+  selectedFormatId?: string;
+  knownFormatIds?: string[];
   outputHeight?: number;
   submitted?: boolean;
 };
@@ -38,7 +50,7 @@ export function canRemoveTask(task: DownloadTask) {
 }
 
 export function canChangeResolution(task: DownloadTask) {
-  return Boolean(task.quality) && !task.submitted
+  return Boolean(task.quality) && !task.needsLink && !task.submitted
     && (!task.status || task.status === "waiting" || task.status === "failed");
 }
 
@@ -58,7 +70,15 @@ export function taskStatus(task: DownloadTask): QueueStatus {
 
 export function isRunnable(task: DownloadTask): boolean {
   const status = taskStatus(task);
-  return !task.submitted && (status === "waiting" || status === "failed" || status === "cancelled");
+  return !task.needsLink && !task.submitted && (status === "waiting" || status === "failed" || status === "cancelled");
+}
+
+export function nextPreviewTask(queue: DownloadTask[]) {
+  return queue.find((task) => task.url && !task.needsLink && !task.previewResolved && task.status !== "completed");
+}
+
+export function canOpenTaskFolder(task: DownloadTask) {
+  return task.status === "completed" && task.outputAvailable === true;
 }
 
 export function createTask(url: URL, format: string, quality?: QualityKey): DownloadTask {
@@ -68,6 +88,15 @@ export function createTask(url: URL, format: string, quality?: QualityKey): Down
     host: url.hostname,
     quality,
     format,
+  };
+}
+
+export function acceptDownloadEvents(ids: Set<string>) {
+  const terminal = new Set<string>();
+  return (event: { id: string; status: QueueStatus }) => {
+    if (!ids.has(event.id) || terminal.has(event.id)) return false;
+    if (event.status !== "running") terminal.add(event.id);
+    return true;
   };
 }
 

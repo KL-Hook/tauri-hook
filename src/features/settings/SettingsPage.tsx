@@ -19,7 +19,7 @@ import {
   translations,
   type LanguageCode,
 } from "@/lib/i18n";
-import { colorSchemes, isColorScheme, type ColorScheme, type ProxySettings } from "./model";
+import { colorSchemes, isColorScheme, speedLimits, type ColorScheme, type ProxySettings } from "./model";
 import type { useDesktopSettings } from "./useDesktopSettings";
 
 function ColorSchemeSettings({ colorScheme, onColorSchemeChange, language }: {
@@ -53,14 +53,14 @@ function SettingRow({
   onCheckedChange,
   disabled = false,
   hint,
-  status,
+  badge,
 }: {
   label: string;
   checked: boolean;
   onCheckedChange: (value: boolean) => void;
   disabled?: boolean;
   hint?: string;
-  status?: string;
+  badge?: string;
 }) {
   const id = useId();
   return (
@@ -68,10 +68,16 @@ function SettingRow({
       <div className="min-w-0">
         <label htmlFor={id} className="text-sm">{label}</label>
         {hint && <p id={`${id}-hint`} className="mt-0.5 text-xs text-muted-foreground">{hint}</p>}
-        {status && <p role="status" className="mt-0.5 text-xs text-muted-foreground">{status}</p>}
       </div>
-      <Switch id={id} checked={checked} onCheckedChange={onCheckedChange}
-        aria-label={label} aria-describedby={hint ? `${id}-hint` : undefined} disabled={disabled} />
+      <div className="flex shrink-0 items-center gap-2">
+        {badge && (
+          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-300">
+            {badge}
+          </span>
+        )}
+        <Switch id={id} checked={checked} onCheckedChange={onCheckedChange}
+          aria-label={label} aria-describedby={hint ? `${id}-hint` : undefined} disabled={disabled} />
+      </div>
     </div>
   );
 }
@@ -322,6 +328,68 @@ export function SettingsPage({ language, colorScheme, onColorSchemeChange, onLan
             </p>
           )}
         </SettingsSection>
+        <SettingsSection title={messages.downloadOptions}>
+          <div className="flex min-h-13 flex-wrap items-center justify-between gap-2 border-b px-4 py-2">
+            <span id="speed-limit" className="text-sm">{messages.speedLimit}</span>
+            <Select
+              value={preferences.speedLimitMb === null ? "off" : String(preferences.speedLimitMb)}
+              items={[
+                { value: "off", label: messages.speedUnlimited },
+                ...speedLimits.map((limit) => ({ value: String(limit), label: `${limit} MB/s` })),
+              ]}
+              onValueChange={(value) => {
+                if (value === "off") patchPreferences({ speedLimitMb: null });
+                else if (speedLimits.includes(Number(value) as (typeof speedLimits)[number])) {
+                  patchPreferences({ speedLimitMb: Number(value) });
+                }
+              }}
+            >
+              <SelectTrigger aria-labelledby="speed-limit" className="w-36">
+                <SelectValue>
+                  {preferences.speedLimitMb === null ? messages.speedUnlimited : `${preferences.speedLimitMb} MB/s`}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem value="off">{messages.speedUnlimited}</SelectItem>
+                  {speedLimits.map((limit) => (
+                    <SelectItem key={limit} value={String(limit)}>{limit} MB/s</SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
+          <SettingRow
+            label={messages.notifyOnComplete}
+            checked={preferences.notifyOnComplete}
+            onCheckedChange={(value) => patchPreferences({ notifyOnComplete: value })}
+          />
+          <SettingRow
+            label={messages.embedSubtitles}
+            checked={preferences.embedSubtitles}
+            onCheckedChange={(value) => patchPreferences({ embedSubtitles: value })}
+          />
+          {preferences.embedSubtitles && (
+            <div className="border-b px-4 py-3">
+              <label htmlFor="subtitle-languages" className="text-sm">{messages.subtitleLanguages}</label>
+              <Input
+                id="subtitle-languages"
+                className="mt-1.5"
+                spellCheck={false}
+                autoComplete="off"
+                value={preferences.subtitleLanguages}
+                placeholder="zh.*,en.*"
+                onChange={(event) => patchPreferences({ subtitleLanguages: event.target.value })}
+              />
+              <p className="mt-1 text-xs text-muted-foreground">{messages.subtitleLanguagesHint}</p>
+            </div>
+          )}
+          <SettingRow
+            label={messages.embedMetadata}
+            checked={preferences.embedMetadata}
+            onCheckedChange={(value) => patchPreferences({ embedMetadata: value })}
+          />
+        </SettingsSection>
         <SettingsSection title={messages.testOptions}>
             <SettingRow
               label={t.allowLocalNetwork}
@@ -350,9 +418,10 @@ export function SettingsPage({ language, colorScheme, onColorSchemeChange, onLan
               checked={desktopValues.disableHardwareAcceleration}
               disabled={desktopDisabled}
               onCheckedChange={(value) => void updateDesktop({ disableHardwareAcceleration: value })}
-              status={desktopValues.disableHardwareAcceleration !== desktop.disableHardwareAccelerationAtStartup
+              hint={desktop.graphicsRecovery ? messages.graphicsRecovery : undefined}
+              badge={desktopValues.disableHardwareAcceleration !== desktop.disableHardwareAccelerationAtStartup
                 ? t.restartRequired
-                : desktop.graphicsRecovery ? messages.graphicsRecovery : undefined}
+                : undefined}
             />
           </SettingsSection>
         )}
