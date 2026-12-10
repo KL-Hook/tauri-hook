@@ -68,6 +68,15 @@ fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn valid_tag(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn version_dir(dir: &Path, digest: &str) -> PathBuf {
     dir.join("ffmpeg").join(digest)
 }
@@ -303,13 +312,7 @@ async fn release_metadata(
     let release: Release =
         serde_json::from_slice(&response.bytes().await.map_err(error)?).map_err(error)?;
     let tag = release.tag_name;
-    if tag.is_empty()
-        || tag.len() > 96
-        || tag.starts_with('.')
-        || !tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
+    if !valid_tag(&tag) {
         return Err("Invalid FFmpeg release tag".into());
     }
     let asset = release
@@ -338,18 +341,26 @@ fn parse_checksum(text: &str, name: &str) -> Option<String> {
 
 async fn release_checksum(
     client: &reqwest::Client,
-    repo: &str,
+    releases: &str,
+    checksum_file: &str,
     name: &str,
-) -> Result<String, String> {
-    let checksum_file = if repo == "vanloctech/ffmpeg-macos" {
-        format!("{name}.sha256")
-    } else {
-        "checksums.sha256".to_owned()
-    };
+) -> Result<(String, String), String> {
+    let latest = client
+        .get(format!("{releases}/latest"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| request_error("GitHub release page", &err))?;
+    // Pin both requests to one release, even if latest changes during installation.
+    let tag = latest
+        .url()
+        .as_str()
+        .strip_prefix(&format!("{releases}/tag/"))
+        .filter(|tag| valid_tag(tag))
+        .ok_or("Invalid GitHub release page redirect")?
+        .to_owned();
     let mut response = client
-        .get(format!(
-            "https://github.com/{repo}/releases/latest/download/{checksum_file}"
-        ))
+        .get(format!("{releases}/download/{tag}/{checksum_file}"))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -367,6 +378,7 @@ async fn release_checksum(
     }
     let text = std::str::from_utf8(&bytes).map_err(error)?;
     parse_checksum(text, name)
+        .map(|digest| (tag, digest))
         .ok_or_else(|| "GitHub release has no checksum for this FFmpeg asset".into())
 }
 
@@ -386,14 +398,20 @@ async fn install(
         .map_err(|_| "Invalid FFmpeg download proxy")?
         .build()
         .map_err(|_| "Could not configure FFmpeg download")?;
+    let releases = format!("https://github.com/{repo}/releases");
     let metadata = release_metadata(&client, repo, name).await;
     let (tag, asset, digest) = match metadata {
         Ok((tag, asset, digest)) => (tag, Some(asset), digest),
         Err(metadata_error) => {
-            let checksum = release_checksum(&client, repo, name)
+            let checksum_file = if repo == "vanloctech/ffmpeg-macos" {
+                format!("{name}.sha256")
+            } else {
+                "checksums.sha256".to_owned()
+            };
+            let (tag, checksum) = release_checksum(&client, &releases, &checksum_file, name)
                 .await
                 .map_err(|checksum_error| format!("{metadata_error} · {checksum_error}"))?;
-            ("latest".to_owned(), None, checksum)
+            (tag, None, checksum)
         }
     };
     let cached = version_dir(&dir, &digest);
@@ -404,9 +422,7 @@ async fn install(
         dependencies::install_source_file(&dir, ACTIVE, &digest)?;
     } else {
         fs::create_dir_all(dir.join("ffmpeg")).map_err(error)?;
-        let release = client.get(format!(
-            "https://github.com/{repo}/releases/download/{tag}/{name}"
-        ));
+        let release = client.get(format!("{releases}/download/{tag}/{name}"));
         let download_dir = dir.join("ffmpeg");
         let archive = if let Some(asset) = asset {
             let api = client
@@ -468,6 +484,50 @@ mod tests {
             Some(hash.to_ascii_lowercase())
         );
         assert_eq!(parse_checksum(&text, "missing.tar.xz"), None);
+    }
+
+    #[test]
+    fn checksum_fallback_resolves_and_pins_the_release_tag() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/releases", listener.local_addr().unwrap());
+        let digest = "a".repeat(64);
+        let checksum = format!("{digest}  ffmpeg.tar.xz\n");
+        let server = std::thread::spawn(move || {
+            for (route, response) in [
+                ("/releases/latest", "HTTP/1.1 302 Found\r\nLocation: /releases/tag/v8.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()),
+                ("/releases/tag/v8.0", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()),
+                ("/releases/download/v8.0/checksums.sha256", format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{checksum}", checksum.len())),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut connection = BufReader::new(stream);
+                let mut line = String::new();
+                connection.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {route} ")));
+                loop {
+                    line.clear();
+                    if connection.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                connection.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let release = tauri::async_runtime::block_on(async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            release_checksum(&client, &base, "checksums.sha256", "ffmpeg.tar.xz")
+                .await
+                .unwrap()
+        });
+        assert_eq!(release, ("v8.0".to_owned(), digest));
+        server.join().unwrap();
     }
 
     #[test]

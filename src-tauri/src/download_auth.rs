@@ -16,6 +16,7 @@ const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
 
 // The frontend may save the currently configured path or one returned by the native picker.
 static PICKED_COOKIE_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PICKED_DOWNLOAD_DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,6 +64,7 @@ pub(crate) struct DownloadAuthSettings {
     browser: Option<Browser>,
     profile: Option<String>,
     cookie_file: Option<PathBuf>,
+    pub(super) download_directory: Option<PathBuf>,
 }
 
 impl DownloadAuthSettings {
@@ -108,14 +110,14 @@ fn validate_profile(profile: &str) -> Result<String, &'static str> {
     Ok(profile.to_owned())
 }
 
-fn settings_path(app: &AppHandle) -> Result<PathBuf, &'static str> {
+pub(super) fn settings_path(app: &AppHandle) -> Result<PathBuf, &'static str> {
     app.path()
         .app_local_data_dir()
         .map(|dir| dir.join(SETTINGS_FILE))
         .map_err(|_| "download_auth_storage")
 }
 
-fn read_settings(path: &Path) -> Result<DownloadAuthSettings, &'static str> {
+pub(super) fn read_stored_settings(path: &Path) -> Result<DownloadAuthSettings, &'static str> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -123,9 +125,11 @@ fn read_settings(path: &Path) -> Result<DownloadAuthSettings, &'static str> {
         }
         Err(_) => return Err("download_auth_storage"),
     };
-    let settings: DownloadAuthSettings =
-        serde_json::from_reader(file.take(1024 * 1024)).map_err(|_| "download_auth_storage")?;
-    settings.validate()
+    serde_json::from_reader(file.take(1024 * 1024)).map_err(|_| "download_auth_storage")
+}
+
+pub(super) fn read_settings(path: &Path) -> Result<DownloadAuthSettings, &'static str> {
+    read_stored_settings(path)?.validate()
 }
 
 pub(crate) fn load(app: &AppHandle) -> Result<DownloadAuthSettings, &'static str> {
@@ -568,6 +572,42 @@ pub(crate) async fn pick_download_cookie_file(
 }
 
 #[tauri::command]
+pub(crate) async fn pick_download_directory(
+    window: WebviewWindow,
+) -> Result<Option<String>, &'static str> {
+    check_main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = window.dialog().file();
+        let current = super::download_desktop::download_directory(&window, false).ok();
+        if let Some(path) = current.filter(|path| path.is_dir()) {
+            dialog = dialog.set_directory(path);
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let dialog = dialog.set_parent(&window);
+        let Some(folder) = dialog.blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let path = folder
+            .into_path()
+            .map_err(|_| "download_directory_unavailable")?;
+        let path = path
+            .canonicalize()
+            .map_err(|_| "download_directory_unavailable")?;
+        let display = path
+            .to_str()
+            .filter(|_| path.is_dir())
+            .ok_or("download_directory_unavailable")?
+            .to_owned();
+        *PICKED_DOWNLOAD_DIRECTORY
+            .lock()
+            .map_err(|_| "download_directory_unavailable")? = Some(path);
+        Ok(Some(display))
+    })
+    .await
+    .map_err(|_| "download_directory_unavailable")?
+}
+
+#[tauri::command]
 pub(crate) async fn save_download_auth_settings(
     window: WebviewWindow,
     settings: DownloadAuthSettings,
@@ -595,11 +635,18 @@ fn save_settings(
     let mut picked = PICKED_COOKIE_FILE
         .lock()
         .map_err(|_| "download_auth_unavailable")?;
+    let mut picked_directory = PICKED_DOWNLOAD_DIRECTORY
+        .lock()
+        .map_err(|_| "download_directory_unavailable")?;
+    let stored = read_stored_settings(path)?;
+    validate_download_directory(
+        settings.download_directory.as_deref(),
+        stored.download_directory.as_deref(),
+        picked_directory.as_deref(),
+    )?;
     if let Some(cookie_file) = &settings.cookie_file {
-        let stored = read_settings(path)
-            .ok()
-            .and_then(|stored| stored.cookie_file);
-        if picked.as_ref() != Some(cookie_file) && stored.as_ref() != Some(cookie_file) {
+        if picked.as_ref() != Some(cookie_file) && stored.cookie_file.as_ref() != Some(cookie_file)
+        {
             return Err("download_auth_file_not_selected");
         }
         open_cookie_file(cookie_file)?;
@@ -612,7 +659,29 @@ fn save_settings(
     file.as_file().sync_all().map_err(storage_error)?;
     file.persist(path).map_err(|_| "download_auth_storage")?;
     *picked = None;
+    *picked_directory = None;
     Ok(settings)
+}
+
+fn validate_download_directory(
+    requested: Option<&Path>,
+    saved: Option<&Path>,
+    picked: Option<&Path>,
+) -> Result<(), &'static str> {
+    let Some(path) = requested else {
+        return Ok(());
+    };
+    if !path.is_absolute() {
+        return Err("download_directory_unavailable");
+    }
+    if requested != saved
+        && (requested != picked
+            || !path.is_dir()
+            || !path.canonicalize().is_ok_and(|current| current == path))
+    {
+        return Err("download_directory_unavailable");
+    }
+    Ok(())
 }
 
 fn open_cookie_file(path: &Path) -> Result<BufReader<File>, &'static str> {
@@ -688,6 +757,44 @@ pub(crate) fn apply_cookie_args(
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn download_directory_requires_an_existing_picker_selection_or_saved_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let other = dir.join("other");
+        fs::create_dir(&other).unwrap();
+        assert!(validate_download_directory(Some(&dir), None, Some(&dir)).is_ok());
+        assert!(validate_download_directory(Some(&dir), Some(&dir), None).is_ok());
+        assert!(validate_download_directory(Some(&other), None, Some(&dir)).is_err());
+        assert!(validate_download_directory(Some(Path::new("relative")), None, None).is_err());
+        let missing = dir.join("missing");
+        assert!(validate_download_directory(Some(&missing), None, Some(&missing)).is_err());
+    }
+
+    #[test]
+    fn persists_download_destination_and_supports_reset() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("download-auth.json");
+        let output = root.path().canonicalize().unwrap();
+        // Seed an existing selection so this test does not share the native picker lock state.
+        fs::write(
+            &path,
+            serde_json::to_vec(&DownloadAuthSettings {
+                download_directory: Some(output.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        save_settings(&path, read_settings(&path).unwrap()).unwrap();
+        assert_eq!(
+            read_settings(&path).unwrap().download_directory,
+            Some(output)
+        );
+        save_settings(&path, DownloadAuthSettings::default()).unwrap();
+        assert!(read_settings(&path).unwrap().download_directory.is_none());
+    }
 
     #[test]
     fn legacy_skip_rules_are_ignored_and_off_adds_no_arguments() {

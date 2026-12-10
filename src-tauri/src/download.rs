@@ -393,7 +393,7 @@ fn build_command(
     destination: &Path,
     options: &MediaOptions,
     proxy: &super::ProxySettings,
-    auth: &super::download_auth::DownloadAuthSettings,
+    auth_path: &Path,
 ) -> Result<(Command, Option<tempfile::NamedTempFile>), &'static str> {
     let MediaOptions {
         url,
@@ -466,7 +466,9 @@ fn build_command(
             "never",
         ]);
     }
-    let cookies = super::download_auth::apply_cookie_args(&mut cmd, auth, url)?;
+    // A queued task must respect authentication changes made since submission.
+    let auth = super::download_auth::read_settings(auth_path)?;
+    let cookies = super::download_auth::apply_cookie_args(&mut cmd, &auth, url)?;
     cmd.arg("--").arg(url.as_str());
     Ok((cmd, cookies))
 }
@@ -618,7 +620,7 @@ fn run_process(
             }
         }
     }
-    let status = loop {
+    loop {
         {
             let mut state = control.lock().map_err(|_| "download_failed")?;
             if state.is_cancelled(task_id) {
@@ -628,7 +630,14 @@ fn run_process(
             match child.try_wait() {
                 Ok(Some(status)) => {
                     state.child = None;
-                    break status;
+                    if (status.success() || status.code() == Some(101))
+                        && let Some(path) = output
+                    {
+                        // Commit success under the cancellation lock, before probing metadata.
+                        state.pending.remove(task_id);
+                        return Ok((path, height));
+                    }
+                    break;
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -638,11 +647,6 @@ fn run_process(
             }
         }
         std::thread::sleep(Duration::from_millis(25));
-    };
-    if (status.success() || status.code() == Some(101))
-        && let Some(path) = output
-    {
-        return Ok((path, height));
     }
     let mut tail = Vec::new();
     if let Ok(len) = stderr.metadata().map(|meta| meta.len())
@@ -673,11 +677,6 @@ pub(crate) async fn run_download_queue(
     {
         return Err("invalid_request".into());
     }
-    let destination = window
-        .path()
-        .download_dir()
-        .map_err(|_| "output_unavailable")?
-        .join("QT-Hook");
     let proxy = super::network::effective_proxy(
         state
             .settings
@@ -686,12 +685,11 @@ pub(crate) async fn run_download_queue(
             .proxy
             .clone(),
     );
-    let auth = super::download_auth::load(window.app_handle())?;
+    let auth_path = super::download_auth::settings_path(window.app_handle())?;
     let guard = RunGuard::acquire(ids)?;
     tauri::async_runtime::spawn_blocking(move || {
         let control = &guard.0;
-        fs::create_dir_all(&destination).map_err(|_| "output_unavailable")?;
-        let destination = fs::canonicalize(destination).map_err(|_| "output_unavailable")?;
+        let destination = super::download_desktop::download_directory(&window, true)?;
         let ytdlp = super::dependencies::download_ytdlp(&dependencies)?;
         let ffmpeg = super::dependencies::download_ffmpeg(&dependencies);
         let mut results = Vec::with_capacity(requests.len());
@@ -718,7 +716,7 @@ pub(crate) async fn run_download_queue(
                         &destination,
                         &options,
                         &proxy,
-                        &auth,
+                        &auth_path,
                     )?;
                     let result = run_process(
                         cmd,
@@ -750,8 +748,7 @@ pub(crate) async fn run_download_queue(
                 })
             };
             let mut state = control.lock().map_err(|_| "download_failed")?;
-            let cancelled = state.is_cancelled(&id);
-            state.pending.remove(&id);
+            let cancelled = state.pending.remove(&id) && state.is_cancelled(&id);
             state.cancelled.remove(&id);
             drop(state);
             let event = match if cancelled {
@@ -759,7 +756,10 @@ pub(crate) async fn run_download_queue(
             } else {
                 result
             } {
-                Ok((path, height)) => TaskEvent::Completed { id, path, height },
+                Ok((path, height)) => {
+                    super::download_desktop::record_completed_output(&path);
+                    TaskEvent::Completed { id, path, height }
+                }
                 Err("download_cancelled") => TaskEvent::Cancelled { id },
                 Err(error) => TaskEvent::Failed { id, error },
             };
@@ -816,13 +816,15 @@ mod tests {
         assert!(validate(&request).is_err());
         request.url = "https://example.com/media".into();
         let options = validate(&request).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
         let command = build_command(
             Path::new("yt-dlp"),
             None,
             Path::new("output"),
             &options,
             &super::super::ProxySettings::Auto,
-            &Default::default(),
+            &auth_path,
         )
         .unwrap();
         let args: Vec<_> = command.0.get_args().collect();
@@ -847,11 +849,59 @@ mod tests {
                 Path::new("output"),
                 &audio,
                 &super::super::ProxySettings::Auto,
-                &Default::default(),
+                &auth_path,
             )
             .unwrap_err(),
             "ffmpeg_required"
         );
+    }
+
+    #[test]
+    fn queued_commands_use_current_authentication_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let cookie_path = dir.path().join("fixture.txt");
+        fs::write(
+            &cookie_path,
+            b"# Netscape HTTP Cookie File\n# Test fixture\n",
+        )
+        .unwrap();
+        fs::write(
+            &auth_path,
+            serde_json::to_vec(&serde_json::json!({
+                "mode": "file",
+                "cookieFile": cookie_path,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let options = validate(&DownloadRequest {
+            id: "fixture".into(),
+            url: "https://example.com/media".into(),
+            quality: Some("best".into()),
+            exact_height: false,
+            format: "mp4".into(),
+        })
+        .unwrap();
+        let command = || {
+            build_command(
+                Path::new("yt-dlp"),
+                None,
+                dir.path(),
+                &options,
+                &super::super::ProxySettings::Auto,
+                &auth_path,
+            )
+            .unwrap()
+        };
+        let (first, first_cookies) = command();
+        assert!(first_cookies.is_some());
+        assert!(first.get_args().any(|arg| arg == "--cookies"));
+
+        fs::write(&auth_path, br#"{"mode":"off"}"#).unwrap();
+        let (next, next_cookies) = command();
+        assert!(next_cookies.is_none());
+        assert!(!next.get_args().any(|arg| arg == "--cookies"));
     }
 
     #[cfg(unix)]
@@ -929,18 +979,18 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
         command.args(["-c", "printf '%s\\n' 'QT_PROGRESS:40%' 'QT_PROGRESS:20%' 'QT_PROGRESS:100%'; touch \"$1\"; printf '%s\\n' \"$2\" 'QT_HEIGHT:360'; exit 101", "fixture"])
             .arg(&file).arg(&marker);
         let mut progress = Vec::new();
+        let control = Mutex::new(TaskControl {
+            pending: ["fixture".to_owned()].into(),
+            ..Default::default()
+        });
         assert_eq!(
-            run_process(
-                command,
-                &destination,
-                "mp4",
-                "fixture",
-                &Mutex::default(),
-                |value| progress.push(value)
-            ),
+            run_process(command, &destination, "mp4", "fixture", &control, |value| {
+                progress.push(value)
+            }),
             Ok((file.clone(), Some(360)))
         );
         assert_eq!(progress, [40, 99]);
+        assert!(!control.lock().unwrap().cancel("fixture"));
 
         let mut command = Command::new("/bin/sh");
         command

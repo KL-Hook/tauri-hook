@@ -1,6 +1,8 @@
 import {
   useEffect,
   useLayoutEffect,
+  useId,
+  useRef,
   useState,
   lazy,
   Suspense,
@@ -15,7 +17,6 @@ import {
   Minus,
   Settings,
   X,
-  CircleHelp,
   LoaderCircle,
   CheckCircle2,
   XCircle,
@@ -56,11 +57,10 @@ import {
   colorSchemeMessages,
   type LanguageCode,
 } from "@/lib/i18n";
-import { effectiveQuality } from "@/lib/download-media";
-import type { DownloadTask } from "@/DownloadPage";
+import { isRunnable, type DownloadTask } from "@/features/downloads/queue";
 import "./App.css";
 
-const DownloadPage = lazy(() => import("@/DownloadPage").then((module) => ({ default: module.DownloadPage })));
+const DownloadPage = lazy(() => import("@/features/downloads/DownloadPage").then((module) => ({ default: module.DownloadPage })));
 const DependenciesPage = lazy(() => import("@/DependenciesPage").then((module) => ({ default: module.DependenciesPage })));
 
 
@@ -273,38 +273,16 @@ function SettingRow({
   hint?: string;
   status?: string;
 }) {
+  const id = useId();
   return (
-    <div className="flex min-h-[50px] items-center justify-between gap-4 border-b px-4 last:border-b-0">
-      <label className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-2 text-sm">
-        <span>{label}</span>
-        {hint && (
-          <span
-            className="group relative inline-flex items-center"
-            title={hint}
-          >
-            <CircleHelp
-              className="size-3.5 text-muted-foreground"
-              aria-label={hint}
-            />
-            <span className="pointer-events-none absolute left-5 top-1/2 z-10 hidden w-64 -translate-y-1/2 rounded-lg border bg-popover p-2 text-xs text-popover-foreground shadow-md group-hover:block">
-              {hint}
-            </span>
-          </span>
-        )}
-      </label>
-      <div className="ml-auto flex items-center gap-2">
-        {status && (
-          <span role="status" className="text-right text-xs text-muted-foreground">{status}</span>
-        )}
-        <Switch
-          checked={checked}
-          onCheckedChange={onCheckedChange}
-          aria-label={label}
-          className="shrink-0"
-          disabled={disabled}
-        />
+    <div className="flex min-h-[50px] items-center justify-between gap-4 border-b px-4 py-2 last:border-b-0">
+      <div className="min-w-0">
+        <label htmlFor={id} className="text-sm">{label}</label>
+        {hint && <p id={`${id}-hint`} className="mt-0.5 text-xs text-muted-foreground">{hint}</p>}
+        {status && <p role="status" className="mt-0.5 text-xs text-muted-foreground">{status}</p>}
       </div>
-      {disabled && <span className="sr-only">{hint}</span>}
+      <Switch id={id} checked={checked} onCheckedChange={onCheckedChange}
+        aria-label={label} aria-describedby={hint ? `${id}-hint` : undefined} disabled={disabled} />
     </div>
   );
 }
@@ -492,14 +470,11 @@ function App() {
   async function startDownloads() {
     if (!isTauri() || downloading) return;
     const requests = queue
-      .filter((task) => !task.status || task.status === "waiting" || task.status === "failed" || task.status === "cancelled")
-      .map(({ id, url, quality, heights, selectedHeight, format }) => ({
-        id,
-        url,
-        quality: effectiveQuality(quality, heights, selectedHeight),
-        exactHeight: selectedHeight !== undefined && heights?.includes(selectedHeight),
-        format,
-      }));
+      .filter(isRunnable)
+      .map(({ id, url, quality, heights, selectedHeight, format }) => {
+        const exactHeight = selectedHeight !== undefined && !!heights?.includes(selectedHeight);
+        return { id, url, quality: exactHeight ? `${selectedHeight}p` : quality, exactHeight, format };
+      });
     if (!requests.length) return;
 
     type TaskEvent =
@@ -548,8 +523,14 @@ function App() {
   const [proxyDraft, setProxyDraft] = useState<ProxySettings>();
   const [invalidProxy, setInvalidProxy] = useState(false);
   const [desktop, setDesktop] = useState<DesktopSnapshot>();
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
+  const [settingsLoadAttempt, setSettingsLoadAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
+  const settingsWriteInFlight = useRef(false);
   const [saveError, setSaveError] = useState(false);
+  const [saveConfirmed, setSaveConfirmed] = useState(false);
+  const [proxyUrlDraft, setProxyUrlDraft] = useState("");
   const native = isTauri();
   const t = translations[language];
   const messages = getSettingsMessages(language);
@@ -571,17 +552,24 @@ function App() {
   useEffect(() => {
     if (!native) return;
     let active = true;
+    setSettingsLoading(true);
+    setSettingsLoadFailed(false);
     void invoke<DesktopSnapshot>("desktop_settings")
       .then((snapshot) => {
-        if (active) setDesktop(snapshot);
+        if (!active) return;
+        setDesktop(snapshot);
+        setProxyUrlDraft(snapshot.settings.proxy.mode === "manual" ? snapshot.settings.proxy.url : "");
       })
       .catch(() => {
-        if (active) setSaveError(true);
+        if (active) setSettingsLoadFailed(true);
+      })
+      .finally(() => {
+        if (active) setSettingsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [native]);
+  }, [native, settingsLoadAttempt]);
 
   function patchPreferences(patch: Partial<Preferences>) {
     setPreferences((current) => ({ ...current, ...patch }));
@@ -603,40 +591,55 @@ function App() {
     }
   }
   async function updateDesktop(update: Partial<DesktopSettings>) {
-    if (!desktop || saving) return false;
+    if (!desktop || settingsWriteInFlight.current) return false;
     const settings = { ...desktop.settings, ...update };
+    settingsWriteInFlight.current = true;
     setSaving(true);
     setSaveError(false);
+    setSaveConfirmed(false);
     try {
       const saved = await invoke<DesktopSettings>("save_desktop_settings", { settings });
-      setDesktop({ ...desktop, settings: saved });
+      setDesktop((current) => current ? { ...current, settings: saved } : current);
+      if (update.proxy && saved.proxy.mode === "manual") setProxyUrlDraft(saved.proxy.url);
+      setSaveConfirmed(true);
       return true;
     } catch (error) {
       if (error === "invalidProxy" && update.proxy) setInvalidProxy(true);
       else setSaveError(true);
       return false;
     } finally {
+      settingsWriteInFlight.current = false;
       setSaving(false);
     }
   }
 
   async function toggleAutostart(enabled: boolean) {
-    if (!desktop || saving) return;
+    if (!desktop || settingsWriteInFlight.current) return;
+    settingsWriteInFlight.current = true;
     setSaving(true);
     setSaveError(false);
+    setSaveConfirmed(false);
     try {
       const actual = await invoke<boolean>("set_launch_at_startup", { enabled });
-      setDesktop({ ...desktop, launchAtStartup: actual });
-      if (actual !== enabled) setSaveError(true);
+      setDesktop((current) => current ? { ...current, launchAtStartup: actual } : current);
+      setSaveError(actual !== enabled);
+      setSaveConfirmed(actual === enabled);
     } catch {
       setSaveError(true);
+      // The OS operation can succeed before its status query fails.
+      const snapshot = await invoke<DesktopSnapshot>("desktop_settings").catch(() => undefined);
+      setDesktop((current) => current ? { ...current, launchAtStartup: snapshot?.launchAtStartup ?? null } : current);
     } finally {
+      settingsWriteInFlight.current = false;
       setSaving(false);
     }
   }
 
   function changeProxyDraft(draft: ProxySettings) {
+    if (draft.mode === "manual") setProxyUrlDraft(draft.url);
     setProxyDraft(draft);
+    setSaveConfirmed(false);
+    setSaveError(false);
     setInvalidProxy(false);
     setConnection({ status: "idle" });
   }
@@ -644,10 +647,12 @@ function App() {
   async function saveProxy() {
     if (proxyChanged && !testing && await updateDesktop({ proxy })) {
       setProxyDraft(undefined);
+      setSaveError(false);
     }
   }
 
   async function testConnection() {
+    if (desktopDisabled || testing || proxyChanged || settingsWriteInFlight.current) return;
     setConnection({ status: "testing" });
     try {
       const latency = await invoke<number>("test_connection", {
@@ -662,7 +667,7 @@ function App() {
 
   const pageMessages = getDownloadMessages(language);
   const desktopValues = desktop?.settings ?? defaultDesktop;
-  const desktopDisabled = !desktop || saving;
+  const desktopDisabled = !desktop || settingsLoading || settingsLoadFailed || saving;
   const trayDisabled = desktopDisabled || !desktop?.trayAvailable;
   const trayBehaviorDisabled = trayDisabled || !desktopValues.showTrayIcon;
   const testing = connection.status === "testing";
@@ -685,7 +690,7 @@ function App() {
     >
       <AppSidebar language={language} page={page} onPageChange={changePage} />
       <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
-        {page !== "download" && <header
+        <header
           className="app-titlebar flex h-12 shrink-0 items-center gap-2 border-b px-3"
           onMouseDown={startWindowDrag}
           onDoubleClick={(event) => {
@@ -703,9 +708,9 @@ function App() {
             {page === "settings" ? t.settings : pageMessages[page]}
           </h1>
           <WindowControls t={t} />
-        </header>}
+        </header>
         <Suspense fallback={page === "download" && <main className="min-h-0 flex-1" aria-busy="true" />}>
-          <DownloadPage language={language} active={page === "download"} queue={queue} setQueue={setQueue} downloading={downloading} onStartDownloads={startDownloads} onStartWindowDrag={startWindowDrag} />
+          <DownloadPage language={language} active={page === "download"} queue={queue} setQueue={setQueue} downloading={downloading} onStartDownloads={startDownloads} />
         </Suspense>
         {dependenciesOpened && (
           <Suspense fallback={page === "dependencies" && <main className="min-h-0 flex-1" aria-busy="true" />}>
@@ -717,13 +722,26 @@ function App() {
             {pageMessages.noPlugins}
           </main>
         ) : page === "settings" ? <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-5xl flex-col gap-4 px-3 py-4 sm:px-4 sm:py-5">
-            {saveError && (
-              <p role="alert" className="text-sm text-destructive">
+          <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-3 py-4 @container sm:px-5 sm:py-6">
+            {settingsLoading && (
+              <p role="status" className="rounded-lg border bg-card px-3.5 py-3 text-sm text-muted-foreground">{messages.loadingSettings}</p>
+            )}
+            {settingsLoadFailed && (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-3">
+                <p className="text-sm text-destructive">{messages.settingsLoadError}</p>
+                <Button type="button" variant="outline" size="sm" onClick={() => setSettingsLoadAttempt((attempt) => attempt + 1)}>
+                  {messages.retrySettings}
+                </Button>
+              </div>
+            )}
+            {saveError && !settingsLoadFailed && (
+              <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-3 text-sm text-destructive">
                 {messages.settingsError}
               </p>
             )}
-            <SettingsSection>
+            {saving && <p role="status" className="text-xs text-muted-foreground">{messages.saving}</p>}
+            {saveConfirmed && !saving && <p role="status" className="text-xs text-emerald-400">{messages.saved}</p>}
+            <SettingsSection title={t.appearance}>
               <LanguageSettings
                 language={language}
                 onChange={changeLanguage}
@@ -766,7 +784,7 @@ function App() {
                 onCheckedChange={(value) =>
                   void updateDesktop({ minimizeToTrayOnStartup: value })
                 }
-                hint={t.trayFeatureNote}
+                hint={native && desktop && trayBehaviorDisabled ? t.trayFeatureNote : undefined}
               />
               <SettingRow
                 label={t.minimizeToTrayOnClose}
@@ -775,7 +793,6 @@ function App() {
                 onCheckedChange={(value) =>
                   void updateDesktop({ minimizeToTrayOnClose: value })
                 }
-                hint={t.trayFeatureNote}
               />
             </SettingsSection>
             <SettingsSection title={t.network}>
@@ -795,10 +812,7 @@ function App() {
                     items={proxyOptions}
                     onValueChange={(mode) => {
                       if (mode === "auto" || mode === "direct") changeProxyDraft({ mode });
-                      if (mode === "manual") {
-                        const saved = desktopValues.proxy;
-                        changeProxyDraft({ mode, url: saved.mode === "manual" ? saved.url : "" });
-                      }
+                      if (mode === "manual") changeProxyDraft({ mode, url: proxyUrlDraft });
                     }}
                   >
                     <SelectTrigger aria-labelledby="proxy-mode" className="w-36" disabled={desktopDisabled || testing}>
@@ -862,7 +876,7 @@ function App() {
                 <SettingRow
                   label={t.allowLocalNetwork}
                   checked={preferences.allowLocalNetwork}
-                  disabled={desktopDisabled || testing}
+                  disabled={testing}
                   onCheckedChange={(value) => {
                     patchPreferences({ allowLocalNetwork: value });
                     setConnection({ status: "idle" });
@@ -872,7 +886,7 @@ function App() {
                 <SettingRow
                   label={messages.keepAwakeDuringTest}
                   checked={preferences.keepAwakeWhileRunning}
-                  disabled={desktopDisabled || testing}
+                  disabled={testing}
                   onCheckedChange={(value) => {
                     patchPreferences({ keepAwakeWhileRunning: value });
                     setConnection({ status: "idle" });

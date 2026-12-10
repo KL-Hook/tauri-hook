@@ -17,6 +17,7 @@
 │   ├── App.css                        # OKLCH 深色配色、窗口拖动区和全局样式
 │   ├── lib/i18n.ts                    # 18 种语言、翻译和系统语言匹配
 │   ├── lib/utils.ts                   # shadcn 类名工具
+│   ├── features/downloads/            # 下载页、链接表单、队列、任务卡片与视频认证
 │   ├── components/icons/              # QT-Hook Logo 和 SVG 图标
 │   └── components/ui/                 # shadcn/ui UI SDK 组件
 └── src-tauri/
@@ -170,9 +171,11 @@ Linux 出现白屏或绘制异常时，可从终端运行 `tauri-hook --disable-
 - VS Code 提供重启生效的 GPU 排障设置与启动参数。 [VS Code 文档](https://code.visualstudio.com/updates/v1_40#_disable-gpu-acceleration)
 - PowerToys Awake 在唤醒任务结束后恢复系统电源行为。 [PowerToys 文档](https://learn.microsoft.com/windows/powertoys/awake)
 
-## 下载界面原型
+## 下载界面
 
-桌面端在单条或批量入队后，使用所选 yt-dlp 查询标题、封面地址和时长。队列通过 WebView 加载封面，B 站封面地址会转为 HTTPS，加载失败时显示媒体图标。下载时 Rust 串行运行队列，通过 Tauri IPC 回传进度和输出路径。文件保存在系统下载目录下的 `QT-Hook` 文件夹。音视频合并、音频提取和 MKV 输出需要 FFmpeg。在「依赖 → FFmpeg」可下载、更新应用管理版，或选择系统版。应用管理版会校验发行资产的 SHA-256；GitHub API 不可用时会改用发行页提供的校验文件，并在 `ffmpeg` 与 `ffprobe` 都可运行后启用新版本；尚未安装时会探测 PATH 和常见安装路径。 [Youwee 下载实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/download.rs) · [Youwee 元数据实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/video.rs)
+下载页底栏的「下载设置」可选择下载位置和 Cookie 来源。保存后，下次开始的下载批次使用新位置；已启动的批次仍使用启动时的目录。「下载目录」打开当前保存位置，默认是系统下载目录下的 `QT-Hook` 文件夹。队列可按状态筛选，选择模式支持批量移除当前筛选结果中的任务。
+
+桌面端在单条或批量入队后，使用所选 yt-dlp 查询标题、封面地址和时长。队列通过 WebView 加载封面，B 站封面地址会转为 HTTPS，加载失败时显示媒体图标。下载时 Rust 串行运行队列，通过 Tauri IPC 回传进度和输出路径。文件保存在下载设置指定的目录。音视频合并、音频提取和 MKV 输出需要 FFmpeg。在「依赖 → FFmpeg」可下载、更新应用管理版，或选择系统版。应用管理版会校验发行资产的 SHA-256；GitHub API 不可用时会改用发行页提供的校验文件，并在 `ffmpeg` 与 `ffprobe` 都可运行后启用新版本；尚未安装时会探测 PATH 和常见安装路径。 [Youwee 下载实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/download.rs) · [Youwee 元数据实现](https://github.com/vanloctech/youwee/blob/c315aa60fff3beae52e1308224432e4701bfb267/src-tauri/src/commands/video.rs)
 
 ## Linux 安装包分类
 

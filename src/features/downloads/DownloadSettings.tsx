@@ -4,7 +4,7 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetFooter, SheetTitle } from "@/components/ui/sheet";
 import type { LanguageCode } from "@/lib/i18n";
 
 const browsers = [
@@ -31,6 +31,7 @@ type AuthSettings = {
   browser: Browser | null;
   profile: string | null;
   cookieFile: string | null;
+  downloadDirectory: string | null;
 };
 
 type DownloadSettingsProps = {
@@ -41,8 +42,11 @@ type DownloadSettingsProps = {
 };
 
 const english = {
-  title: "Video authentication",
-  description: "Use cookies for videos that require sign-in.",
+  title: "Download settings",
+  directory: "Download location",
+  defaultDirectory: "Default location",
+  resetDirectory: "Use default location",
+  directoryError: "Could not use this folder. Choose an existing folder and try again.",
   source: "Cookie source",
   off: "Off",
   browser: "From browser",
@@ -63,8 +67,8 @@ const english = {
   cancel: "Cancel",
   save: "Save",
   saving: "Saving…",
-  loadError: "Could not load video authentication settings.",
-  saveError: "Could not save video authentication settings.",
+  loadError: "Could not load download settings.",
+  saveError: "Could not save download settings.",
   pickerError: "Could not open the cookie file picker.",
   browserRequired: "Select a browser.",
   invalidProfile: "Select an available browser profile.",
@@ -73,8 +77,11 @@ const english = {
 };
 
 const simplified: typeof english = {
-  title: "视频认证",
-  description: "需要登录的视频可使用 Cookie。",
+  title: "下载设置",
+  directory: "设置下载位置",
+  defaultDirectory: "默认位置",
+  resetDirectory: "恢复默认位置",
+  directoryError: "无法使用此文件夹，请重新选择。",
   source: "Cookie 来源",
   off: "关闭",
   browser: "从浏览器",
@@ -95,8 +102,8 @@ const simplified: typeof english = {
   cancel: "取消",
   save: "保存",
   saving: "正在保存…",
-  loadError: "无法加载视频认证设置。",
-  saveError: "无法保存视频认证设置。",
+  loadError: "无法加载下载设置。",
+  saveError: "无法保存下载设置。",
   pickerError: "无法打开 Cookie 文件选择器。",
   browserRequired: "请选择浏览器。",
   invalidProfile: "请选择可用的浏览器配置文件。",
@@ -105,8 +112,11 @@ const simplified: typeof english = {
 };
 
 const traditional: typeof english = {
-  title: "影片驗證",
-  description: "需要登入的影片可使用 Cookie。",
+  title: "下載設定",
+  directory: "設定下載位置",
+  defaultDirectory: "預設位置",
+  resetDirectory: "恢復預設位置",
+  directoryError: "無法使用此資料夾，請重新選擇。",
   source: "Cookie 來源",
   off: "關閉",
   browser: "從瀏覽器",
@@ -127,8 +137,8 @@ const traditional: typeof english = {
   cancel: "取消",
   save: "儲存",
   saving: "正在儲存…",
-  loadError: "無法載入影片驗證設定。",
-  saveError: "無法儲存影片驗證設定。",
+  loadError: "無法載入下載設定。",
+  saveError: "無法儲存下載設定。",
   pickerError: "無法開啟 Cookie 檔案選擇器。",
   browserRequired: "請選擇瀏覽器。",
   invalidProfile: "請選擇可用的瀏覽器設定檔。",
@@ -138,6 +148,7 @@ const traditional: typeof english = {
 
 type MessageKey = keyof typeof english;
 const commandErrors: Record<string, MessageKey> = {
+  download_directory_unavailable: "directoryError",
   download_auth_browser_required: "browserRequired",
   download_auth_browser_unavailable: "noBrowsers",
   download_auth_invalid_profile: "invalidProfile",
@@ -168,6 +179,7 @@ export function DownloadSettings({ language, open, onOpenChange, onSaved }: Down
   const [error, setError] = useState<MessageKey>();
   const [busy, setBusy] = useState<"save" | "pick">();
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [detectAttempt, setDetectAttempt] = useState(0);
 
   useEffect(() => {
     if (!open) return;
@@ -192,21 +204,21 @@ export function DownloadSettings({ language, open, onOpenChange, onSaved }: Down
       () => { if (active) setDetected("failed"); },
     );
     return () => { active = false; };
-  }, [open, browserMode, loadAttempt]);
+  }, [open, browserMode, detectAttempt]);
 
   function update(changes: Partial<AuthSettings>) {
     setError(undefined);
     setSettings((current) => current && { ...current, ...changes });
   }
 
-  async function pickFile() {
+  async function pickPath(kind: "directory" | "cookie") {
     setBusy("pick");
     setError(undefined);
     try {
-      const path = await invoke<string | null>("pick_download_cookie_file");
-      if (path) update({ cookieFile: path });
+      const path = await invoke<string | null>(kind === "directory" ? "pick_download_directory" : "pick_download_cookie_file");
+      if (path) update(kind === "directory" ? { downloadDirectory: path } : { cookieFile: path });
     } catch (error) {
-      setError(getErrorMessage(error, "pickerError"));
+      setError(getErrorMessage(error, kind === "directory" ? "directoryError" : "pickerError"));
     } finally {
       setBusy(undefined);
     }
@@ -240,27 +252,42 @@ export function DownloadSettings({ language, open, onOpenChange, onSaved }: Down
         overlayClassName="bg-black/45 supports-backdrop-filter:backdrop-blur-none"
         className="inset-0 m-auto h-fit max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-xl overflow-hidden rounded-2xl border transition-opacity data-[side=center]:top-0 data-[side=center]:left-0 data-[side=center]:translate-none"
       >
-        <SheetHeader className="shrink-0 px-5 py-4 text-left">
-          <SheetTitle className="text-lg font-semibold">{messages.title}</SheetTitle>
-          <SheetDescription className="text-foreground/85">{messages.description}</SheetDescription>
-        </SheetHeader>
+        <SheetTitle className="sr-only">{messages.title}</SheetTitle>
         <form onSubmit={save} className="flex min-h-0 flex-col">
-          <div className="overflow-y-auto px-5 pb-5">
+          <div className="min-h-0 overflow-y-auto px-4 py-4 sm:px-5">
             {!settings && !error && <p role="status">{messages.loading}</p>}
             {settings && (
-              <fieldset disabled={!!busy} className="min-w-0 space-y-5">
-                <div className="space-y-1.5">
-                  <label htmlFor={`${id}-mode`} className="block font-medium">{messages.source}</label>
-                  <Select value={settings.mode} onValueChange={(mode) => { if (mode) update({ mode }); }}>
-                    <SelectTrigger id={`${id}-mode`} disabled={!!busy} className="w-full sm:w-52">
-                      <SelectValue>{messages[settings.mode]}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {modes.map((mode) => (
-                        <SelectItem key={mode} value={mode} label={messages[mode]}>{messages[mode]}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+              <fieldset disabled={!!busy} className="min-w-0 space-y-4">
+                <div className="grid min-w-0 grid-cols-2 items-start gap-3 sm:gap-4">
+                  <div className="min-w-0 space-y-1.5">
+                    <label htmlFor={`${id}-directory`} className="block font-medium">{messages.directory}</label>
+                    <div className="flex items-center gap-1.5">
+                      <Input id={`${id}-directory`} className="h-9 truncate" readOnly value={settings.downloadDirectory ?? ""}
+                        placeholder={messages.defaultDirectory} title={settings.downloadDirectory ?? undefined} />
+                      <Button type="button" size="icon" variant="outline" className="size-9 shrink-0"
+                        aria-label={messages.directory} title={messages.directory} onClick={() => void pickPath("directory")}>
+                        <FolderOpenIcon aria-hidden="true" />
+                      </Button>
+                    </div>
+                    {settings.downloadDirectory && (
+                      <Button type="button" size="xs" variant="ghost" onClick={() => update({ downloadDirectory: null })}>
+                        {messages.resetDirectory}
+                      </Button>
+                    )}
+                  </div>
+                  <div className="min-w-0 space-y-1.5">
+                    <label htmlFor={`${id}-mode`} className="block font-medium">{messages.source}</label>
+                    <Select value={settings.mode} onValueChange={(mode) => { if (mode) update({ mode }); }}>
+                      <SelectTrigger id={`${id}-mode`} disabled={!!busy} className="h-9 w-full min-w-0 px-2 sm:px-3">
+                        <SelectValue>{messages[settings.mode]}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {modes.map((mode) => (
+                          <SelectItem key={mode} value={mode} label={messages[mode]}>{messages[mode]}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
                 {settings.mode === "browser" && (
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -295,7 +322,7 @@ export function DownloadSettings({ language, open, onOpenChange, onSaved }: Down
                     <label htmlFor={`${id}-file`} className="font-medium">{messages.fileLabel}</label>
                     <div className="flex items-center gap-2">
                       <Input id={`${id}-file`} readOnly value={settings.cookieFile ?? ""} placeholder={messages.noFile} title={settings.cookieFile ?? undefined} />
-                      <Button type="button" variant="outline" onClick={() => void pickFile()}>
+                      <Button type="button" variant="outline" onClick={() => void pickPath("cookie")}>
                         <FolderOpenIcon aria-hidden="true" /> {messages.browse}
                       </Button>
                     </div>
@@ -305,7 +332,7 @@ export function DownloadSettings({ language, open, onOpenChange, onSaved }: Down
             )}
             {error && <p role="alert" className="mt-3 text-sm text-destructive">{messages[error]}</p>}
             {browserMode && detected === "failed" && (
-              <Button type="button" variant="outline" className="mt-2" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>{messages.retry}</Button>
+              <Button type="button" variant="outline" className="mt-2" onClick={() => setDetectAttempt((attempt) => attempt + 1)}>{messages.retry}</Button>
             )}
             {!settings && error && (
               <Button type="button" variant="outline" className="mt-2" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>{messages.retry}</Button>

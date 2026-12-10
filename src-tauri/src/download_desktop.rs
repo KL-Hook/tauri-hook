@@ -1,7 +1,25 @@
-use std::{fs, path::PathBuf};
+use std::{
+    collections::VecDeque,
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
+
+// Only files confirmed by the downloader can open a previous destination.
+static COMPLETED_OUTPUTS: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
+
+pub(super) fn record_completed_output(path: &Path) {
+    if let Ok(mut paths) = COMPLETED_OUTPUTS.lock() {
+        paths.retain(|existing| existing != path);
+        if paths.len() >= 4096 {
+            paths.pop_front();
+        }
+        paths.push_back(path.to_owned());
+    }
+}
 
 #[tauri::command]
 pub(crate) async fn paste_download_link(window: WebviewWindow) -> Result<String, String> {
@@ -35,23 +53,67 @@ pub(crate) async fn paste_download_link(window: WebviewWindow) -> Result<String,
     .map_err(|_| "clipboard_unavailable")?
 }
 
+pub(super) fn download_directory(
+    window: &WebviewWindow,
+    create_default: bool,
+) -> Result<PathBuf, &'static str> {
+    const ERROR: &str = "output_unavailable";
+    let stored = super::download_auth::settings_path(window.app_handle()).map_err(|_| ERROR)?;
+    let settings = super::download_auth::read_stored_settings(&stored).map_err(|_| ERROR)?;
+    if let Some(path) = settings.download_directory {
+        // Do not recreate a removed custom directory or follow a replacement symlink.
+        if path.is_absolute()
+            && path.is_dir()
+            && path.canonicalize().is_ok_and(|current| current == path)
+        {
+            return Ok(path);
+        }
+        return Err(ERROR);
+    }
+    let default = window
+        .path()
+        .download_dir()
+        .map_err(|_| ERROR)?
+        .join("QT-Hook");
+    if create_default {
+        fs::create_dir_all(&default).map_err(|_| ERROR)?;
+        default.canonicalize().map_err(|_| ERROR)
+    } else {
+        Ok(default)
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn open_download_directory(window: WebviewWindow) -> Result<(), String> {
+    open_destination(window, None).await
+}
+
 #[tauri::command]
 pub(crate) async fn open_download_folder(
     window: WebviewWindow,
     path: PathBuf,
 ) -> Result<(), String> {
+    open_destination(window, Some(path)).await
+}
+
+async fn open_destination(window: WebviewWindow, file: Option<PathBuf>) -> Result<(), String> {
     super::require_main(&window)?;
-    let destination = window
-        .path()
-        .download_dir()
-        .map_err(|_| "output_unavailable")?
-        .join("QT-Hook");
     tauri::async_runtime::spawn_blocking(move || {
-        let destination = fs::canonicalize(destination).map_err(|_| "output_unavailable")?;
-        let file = fs::canonicalize(path).map_err(|_| "output_unavailable")?;
-        if !file.is_file() || file.parent() != Some(destination.as_path()) {
-            return Err("output_unavailable".into());
-        }
+        let destination = if let Some(file) = file {
+            let recognized = COMPLETED_OUTPUTS
+                .lock()
+                .map_err(|_| "output_unavailable")?
+                .contains(&file);
+            if !recognized
+                || !file.is_file()
+                || fs::canonicalize(&file).ok().as_ref() != Some(&file)
+            {
+                return Err("output_unavailable".into());
+            }
+            file.parent().ok_or("output_unavailable")?.to_owned()
+        } else {
+            download_directory(&window, true)?
+        };
         window
             .opener()
             .open_path(

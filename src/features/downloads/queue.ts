@@ -1,0 +1,66 @@
+export const queueFilters = ["all", "waiting", "running", "completed", "failed", "cancelled"] as const;
+export type QueueFilter = (typeof queueFilters)[number];
+type QueueStatus = Exclude<QueueFilter, "all">;
+export const qualityOptions = ["best", "4320p", "2160p", "1440p", "1080p", "720p", "480p", "360p"] as const;
+export type QualityKey = (typeof qualityOptions)[number];
+export const MAX_QUEUE_TASKS = 1000;
+
+export type DownloadTask = {
+  id: string;
+  url: string;
+  host: string;
+  quality?: string;
+  format: string;
+  status?: QueueStatus;
+  error?: string;
+  progress?: number;
+  outputPath?: string;
+  title?: string;
+  thumbnail?: string;
+  duration?: number;
+  previewResolved?: boolean;
+  previewNeedsAuth?: boolean;
+  previewRevision?: number;
+  heights?: number[];
+  selectedHeight?: number;
+  outputHeight?: number;
+  submitted?: boolean;
+};
+
+export function canRemoveTask(task: DownloadTask) {
+  return !task.submitted && task.status !== "running";
+}
+
+export function canChangeResolution(task: DownloadTask) {
+  return Boolean(task.quality) && !task.submitted
+    && (!task.status || task.status === "waiting" || task.status === "failed");
+}
+
+export function parseDownloadUrl(value: string): URL {
+  const url = new URL(value.trim());
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new Error();
+  if (["www.bilibili.com", "bilibili.com", "m.bilibili.com"].includes(url.hostname)
+    && /^\/video\/(?:BV[\da-z]+|av\d+)\/?$/i.test(url.pathname)) {
+    for (const key of ["spm_id_from", "trackid", "vd_source"]) url.searchParams.delete(key);
+  }
+  return url;
+}
+
+export function taskStatus(task: DownloadTask): QueueStatus {
+  return task.status ?? "waiting";
+}
+
+export function isRunnable(task: DownloadTask): boolean {
+  const status = taskStatus(task);
+  return !task.submitted && (status === "waiting" || status === "failed" || status === "cancelled");
+}
+
+export function createTask(url: URL, format: string, quality?: QualityKey): DownloadTask {
+  return {
+    id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`,
+    url: url.href,
+    host: url.hostname,
+    quality,
+    format,
+  };
+}
