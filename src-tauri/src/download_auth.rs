@@ -274,11 +274,14 @@ fn linux_browser_executable(path: &Path, browser: Browser, snap_installed: bool)
 fn detect_browsers() -> Vec<DetectedBrowser> {
     #[cfg(target_os = "linux")]
     use Browser::*;
-    let env_path = |key| {
+    // A named fn is higher-ranked (`for<'a> Fn(&'a str)`) on every platform,
+    // unlike an un-annotated closure which only infers one concrete lifetime
+    // and fails to satisfy `platform_browsers` on Windows/macOS.
+    fn env_path(key: &str) -> Option<PathBuf> {
         std::env::var_os(key)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-    };
+    }
     #[cfg(not(target_os = "linux"))]
     return platform_browsers(env_path);
     #[cfg(target_os = "linux")]
