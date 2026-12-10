@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "build:deb": "bun run scripts/build-deb.ts",
+    "bench:queue": "bun run scripts/bench-download-queue.ts",
     "prepare:ffmpeg": "bun run scripts/prepare-ffmpeg.ts",
     "dev:bundled": "bun run scripts/prepare-ytdlp.ts && tauri dev --config src-tauri/tauri.sidecar.conf.json",
     "build:bundled": "bun run scripts/prepare-ytdlp.ts && tauri build --config src-tauri/tauri.sidecar.conf.json"

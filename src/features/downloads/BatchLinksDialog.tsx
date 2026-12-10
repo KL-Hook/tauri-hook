@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useState, type SubmitEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import type { getDownloadMessages } from "@/lib/i18n";
@@ -22,7 +22,7 @@ export function BatchLinksDialog({ open, onOpenChange, t, queue, queueFull, onAd
     onOpenChange(next);
   }
 
-  function addBatch(event: FormEvent<HTMLFormElement>) {
+  function addBatch(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const links = input.trim().split(/\s+/).filter(Boolean);
     if (!links.length) {

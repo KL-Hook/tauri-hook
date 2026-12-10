@@ -5,6 +5,12 @@ export const qualityOptions = ["best", "4320p", "2160p", "1440p", "1080p", "720p
 export type QualityKey = (typeof qualityOptions)[number];
 export const MAX_QUEUE_TASKS = 1000;
 
+export type MediaType = "video" | "audio";
+export const mediaFormats: Record<MediaType, readonly string[]> = {
+  video: ["MP4", "WebM", "MKV"],
+  audio: ["MP3", "M4A", "Opus"],
+};
+
 export type DownloadTask = {
   id: string;
   url: string;
@@ -63,4 +69,30 @@ export function createTask(url: URL, format: string, quality?: QualityKey): Down
     quality,
     format,
   };
+}
+
+export function withoutId(current: Set<string>, id: string) {
+  if (!current.has(id)) return current;
+  const next = new Set(current);
+  next.delete(id);
+  return next;
+}
+
+export type QueueSummary = {
+  counts: Record<QueueFilter, number>;
+  visibleTasks: DownloadTask[];
+  runnable: number;
+};
+
+export function summarizeQueue(queue: DownloadTask[], filter: QueueFilter): QueueSummary {
+  const counts: Record<QueueFilter, number> = { all: queue.length, waiting: 0, running: 0, completed: 0, failed: 0, cancelled: 0 };
+  const visibleTasks: DownloadTask[] = [];
+  let runnable = 0;
+  for (const task of queue) {
+    const status = taskStatus(task);
+    counts[status]++;
+    if (filter === "all" || filter === status) visibleTasks.push(task);
+    if (isRunnable(task)) runnable++;
+  }
+  return { counts, visibleTasks, runnable };
 }

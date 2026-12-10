@@ -1,16 +1,14 @@
-import { useRef, type FormEvent } from "react";
+import { useRef, type SubmitEvent } from "react";
 import { ClipboardPaste, FileVideo, Link2, ListPlus, Music2, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { getDownloadMessages } from "@/lib/i18n";
-import { qualityOptions, type QualityKey } from "./queue";
+import { mediaFormats, qualityOptions, type MediaType, type QualityKey } from "./queue";
 import type { DownloadLabels } from "./messages";
 
-export type MediaType = "video" | "audio";
-
-const formats = { video: ["MP4", "WebM", "MKV"], audio: ["MP3", "M4A", "Opus"] };
+const formats = mediaFormats;
 
 type ComposerProps = {
   t: ReturnType<typeof getDownloadMessages>;
@@ -22,7 +20,7 @@ type ComposerProps = {
   quality: QualityKey;
   format: string;
   onLinkChange: (link: string) => void;
-  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onSubmit: (event: SubmitEvent<HTMLFormElement>) => void;
   onPaste: () => Promise<boolean>;
   onBatch: () => void;
   onModeChange: (mode: MediaType) => void;
