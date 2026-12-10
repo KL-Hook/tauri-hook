@@ -66,7 +66,7 @@ pub(crate) fn save_tray_language(
         fs::write(&temporary, language).map_err(|error| error.to_string())?;
         fs::rename(&temporary, path).map_err(|error| error.to_string())?;
     }
-    let menu = app.state::<super::TrayMenu>();
+    let menu = app.state::<crate::tray::TrayMenu>();
     let items = menu.0.lock().map_err(|error| error.to_string())?.clone();
     if let Some((toggle, quit)) = items {
         toggle

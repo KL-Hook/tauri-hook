@@ -27,7 +27,9 @@
     ├── capabilities/default.json      # 主窗口最小权限清单
     ├── build.rs                       # tauri_build::build()
     ├── src/main.rs                    # 桌面可执行程序入口
-    ├── src/lib.rs                     # Rust commands、网络测试、托盘与启动设置
+    ├── src/lib.rs                     # 应用组装、共享守护与窗口生命周期
+    ├── src/desktop.rs                 # 桌面设置持久化与系统集成命令
+    ├── src/tray.rs                    # 托盘构建与主窗口显示切换
     └── icons/                          # 应用及平台图标
 ```
 

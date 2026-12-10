@@ -537,6 +537,24 @@ pub(crate) fn get_download_auth_settings(
 }
 
 #[tauri::command]
+pub(crate) fn reset_download_auth_settings(
+    window: WebviewWindow,
+) -> Result<DownloadAuthSettings, &'static str> {
+    check_main_window(&window)?;
+    remove_settings(&settings_path(window.app_handle())?)?;
+    Ok(DownloadAuthSettings::default())
+}
+
+/// Drop the stored file so a corrupt configuration can be replaced without editing it by hand.
+fn remove_settings(path: &Path) -> Result<(), &'static str> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("download_auth_storage"),
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn pick_download_cookie_file(
     window: WebviewWindow,
 ) -> Result<Option<String>, &'static str> {
@@ -888,6 +906,20 @@ mod tests {
             browser_selector(&settings, &detected),
             Err("download_auth_browser_unavailable")
         );
+    }
+
+    #[test]
+    fn corrupt_settings_can_be_discarded() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("download-auth.json");
+        fs::write(&path, b"{not json").unwrap();
+        assert_eq!(
+            read_settings(&path).unwrap_err(),
+            "download_auth_storage"
+        );
+        remove_settings(&path).unwrap();
+        assert_eq!(read_settings(&path).unwrap().mode, CookieMode::Off);
+        remove_settings(&path).unwrap();
     }
 
     #[test]

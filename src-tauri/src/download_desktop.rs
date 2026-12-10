@@ -129,7 +129,7 @@ async fn open_destination(window: WebviewWindow, file: Option<PathBuf>) -> Resul
 #[tauri::command]
 pub(crate) async fn get_youtube_cover(
     window: WebviewWindow,
-    state: tauri::State<'_, super::DesktopState>,
+    state: tauri::State<'_, crate::desktop::DesktopState>,
     video_id: String,
 ) -> Result<tauri::ipc::Response, String> {
     super::require_main(&window)?;

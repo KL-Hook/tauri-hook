@@ -385,7 +385,7 @@ async fn release_checksum(
 async fn install(
     dir: PathBuf,
     progress: Channel<InstallProgress>,
-    proxy: super::ProxySettings,
+    proxy: crate::network::ProxySettings,
 ) -> Result<DependencySourceStatus, String> {
     let (repo, name) = asset()?;
     let builder = reqwest::Client::builder()
@@ -462,7 +462,7 @@ async fn install(
 #[tauri::command]
 pub(crate) async fn install_ffmpeg(
     window: WebviewWindow,
-    state: tauri::State<'_, super::DesktopState>,
+    state: tauri::State<'_, crate::desktop::DesktopState>,
     progress: Channel<InstallProgress>,
 ) -> Result<DependencySourceStatus, String> {
     let dir = dependencies::directory(&window)?;

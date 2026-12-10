@@ -15,6 +15,7 @@ use tauri::{Manager, WebviewWindow, ipc::Channel};
 const PROGRESS_PREFIX: &str = "QT_PROGRESS:";
 const HEIGHT_PREFIX: &str = "QT_HEIGHT:";
 const FILE_PREFIX: &str = "QT_FILE:";
+const DESTINATION_PREFIX: &str = "[download] Destination: ";
 const MAX_TASKS: usize = 1_000;
 static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
     exiting: false,
@@ -257,7 +258,7 @@ pub(crate) struct VideoPreview {
 fn read_video_preview(
     ytdlp: &Path,
     url: &tauri::Url,
-    proxy: &super::ProxySettings,
+    proxy: &crate::network::ProxySettings,
     auth: &super::download_auth::DownloadAuthSettings,
 ) -> Result<VideoPreview, &'static str> {
     let mut output = tempfile::tempfile().map_err(|_| "preview_unavailable")?;
@@ -364,7 +365,7 @@ fn read_video_preview(
 #[tauri::command]
 pub(crate) async fn get_download_preview(
     window: WebviewWindow,
-    state: tauri::State<'_, super::DesktopState>,
+    state: tauri::State<'_, crate::desktop::DesktopState>,
     url: String,
 ) -> Result<VideoPreview, String> {
     let dependencies = super::dependencies::directory(&window)?;
@@ -392,7 +393,7 @@ fn build_command(
     ffmpeg: Option<&Path>,
     destination: &Path,
     options: &MediaOptions,
-    proxy: &super::ProxySettings,
+    proxy: &crate::network::ProxySettings,
     auth_path: &Path,
 ) -> Result<(Command, Option<tempfile::NamedTempFile>), &'static str> {
     let MediaOptions {
@@ -504,6 +505,26 @@ fn progress_percent(line: &str) -> Option<u8> {
     (0.0..=100.0).contains(&number).then_some(number as u8)
 }
 
+/// The number of tracks yt-dlp will download, taken from its "Downloading 1 format(s): 137+140" line.
+fn selected_format_count(line: &str) -> Option<usize> {
+    if !line.contains("Downloading ") {
+        return None;
+    }
+    let (_, formats) = line.split_once("format(s): ")?;
+    let count = formats.trim().split('+').count();
+    (1..=16).contains(&count).then_some(count)
+}
+
+/// Map one track's percentage onto the whole task so a second track does not restart from zero.
+fn overall_percent(track: usize, total: usize, percent: u8) -> u8 {
+    let total = total.max(1);
+    if total == 1 {
+        return percent.min(99);
+    }
+    let track = track.clamp(1, total);
+    ((((track - 1) as f32 + percent as f32 / 100.0) / total as f32) * 99.0) as u8
+}
+
 fn confirmed_output(line: &str, destination: &Path, format: &str) -> Option<PathBuf> {
     let file: String = serde_json::from_str(line.strip_prefix(FILE_PREFIX)?).ok()?;
     let full_path = fs::canonicalize(file).ok()?;
@@ -586,6 +607,9 @@ fn run_process(
     let mut output = None;
     let mut height = None;
     let mut previous = 0;
+    let mut total_tracks = 1;
+    let mut current_track = 0;
+    let mut last_destination = String::new();
     if let Some(stdout) = stdout {
         let mut reader = BufReader::new(stdout);
         loop {
@@ -605,8 +629,17 @@ fn run_process(
             }
             let line = String::from_utf8_lossy(&line);
             let line = line.trim_end();
-            if let Some(percent) = progress_percent(line) {
-                let percent = percent.min(99);
+            if let Some(count) = selected_format_count(line) {
+                total_tracks = count;
+            } else if let Some(path) = line.strip_prefix(DESTINATION_PREFIX) {
+                // A separate destination marks the next merged track, e.g. video then audio.
+                if path != last_destination {
+                    last_destination = path.to_owned();
+                    current_track += 1;
+                    total_tracks = total_tracks.max(current_track);
+                }
+            } else if let Some(percent) = progress_percent(line) {
+                let percent = overall_percent(current_track, total_tracks, percent);
                 if percent > previous {
                     previous = percent;
                     progress(percent);
@@ -662,7 +695,7 @@ fn run_process(
 #[tauri::command]
 pub(crate) async fn run_download_queue(
     window: WebviewWindow,
-    state: tauri::State<'_, super::DesktopState>,
+    state: tauri::State<'_, crate::desktop::DesktopState>,
     requests: Vec<DownloadRequest>,
     events: Channel<TaskEvent>,
 ) -> Result<Vec<TaskEvent>, String> {
@@ -787,6 +820,69 @@ mod tests {
     }
 
     #[test]
+    fn merged_tracks_share_the_progress_bar() {
+        assert_eq!(
+            selected_format_count("[info] abc: Downloading 1 format(s): 137+140"),
+            Some(2)
+        );
+        assert_eq!(
+            selected_format_count("[info] abc: Downloading 1 format(s): 18"),
+            Some(1)
+        );
+        assert_eq!(selected_format_count("QT_PROGRESS: 42.7%"), None);
+        assert_eq!(overall_percent(1, 1, 100), 99);
+        assert_eq!(overall_percent(1, 1, 40), 40);
+        assert_eq!(overall_percent(1, 2, 100), 49);
+        assert_eq!(overall_percent(2, 2, 0), 49);
+        assert_eq!(overall_percent(2, 2, 100), 99);
+        assert_eq!(overall_percent(3, 2, 100), 99);
+    }
+
+    #[test]
+    fn cancelled_and_exiting_tasks_never_spawn() {
+        let mut cancelled = TaskControl {
+            pending: ["cancelled".to_owned()].into(),
+            ..Default::default()
+        };
+        assert!(cancelled.cancel("cancelled"));
+        assert_eq!(
+            cancelled
+                .spawn("cancelled", Command::new("qt-hook-missing-binary"))
+                .unwrap_err(),
+            "download_cancelled"
+        );
+
+        let mut exiting = TaskControl {
+            exiting: true,
+            pending: ["pending".to_owned()].into(),
+            ..Default::default()
+        };
+        assert!(exiting.is_cancelled("pending"));
+        assert_eq!(
+            exiting
+                .spawn("pending", Command::new("qt-hook-missing-binary"))
+                .unwrap_err(),
+            "download_cancelled"
+        );
+    }
+
+    #[test]
+    fn cancelling_finished_or_unknown_tasks_reports_noop() {
+        let mut control = TaskControl::default();
+        assert!(!control.cancel("finished"));
+        assert!(!control.is_cancelled("finished"));
+
+        let mut control = TaskControl {
+            pending: ["queued".to_owned()].into(),
+            ..Default::default()
+        };
+        assert!(!control.cancel("other"));
+        assert!(!control.is_cancelled("other"));
+        assert!(control.cancel("queued"));
+        assert!(control.is_cancelled("queued"));
+    }
+
+    #[test]
     fn youtube_preview_and_download_command_enable_node() {
         for (url, youtube) in [
             ("https://www.youtube.com/watch?v=Gw0RhBzuNi0", true),
@@ -823,7 +919,7 @@ mod tests {
             None,
             Path::new("output"),
             &options,
-            &super::super::ProxySettings::Auto,
+            &crate::network::ProxySettings::Auto,
             &auth_path,
         )
         .unwrap();
@@ -848,7 +944,7 @@ mod tests {
                 None,
                 Path::new("output"),
                 &audio,
-                &super::super::ProxySettings::Auto,
+                &crate::network::ProxySettings::Auto,
                 &auth_path,
             )
             .unwrap_err(),
@@ -889,7 +985,7 @@ mod tests {
                 None,
                 dir.path(),
                 &options,
-                &super::super::ProxySettings::Auto,
+                &crate::network::ProxySettings::Auto,
                 &auth_path,
             )
             .unwrap()
@@ -924,7 +1020,7 @@ printf '%s\n' '[{"height":720,"vcodec":"h264"},{"height":1080,"vcodec":"av1"},{"
         let preview = read_video_preview(
             &extractor,
             &url,
-            &super::super::ProxySettings::Auto,
+            &crate::network::ProxySettings::Auto,
             &Default::default(),
         )
         .unwrap();

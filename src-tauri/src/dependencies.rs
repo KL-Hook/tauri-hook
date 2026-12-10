@@ -272,7 +272,7 @@ async fn page_release(client: &reqwest::Client, name: &str) -> Result<StableRele
     })
 }
 
-fn release_client(proxy: super::ProxySettings) -> Result<reqwest::Client, String> {
+fn release_client(proxy: crate::network::ProxySettings) -> Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder()
         .user_agent("QT-Hook")
         .connect_timeout(Duration::from_secs(15))
@@ -296,7 +296,7 @@ async fn latest_release(client: &reqwest::Client, name: &str) -> Result<StableRe
 async fn install(
     dir: PathBuf,
     progress: IpcChannel<InstallProgress>,
-    proxy: super::ProxySettings,
+    proxy: crate::network::ProxySettings,
 ) -> Result<YtdlpStatus, String> {
     let name = asset_name()?;
     let client = release_client(proxy)?;
@@ -388,7 +388,7 @@ pub(crate) async fn get_ytdlp_status(window: WebviewWindow) -> Result<YtdlpStatu
 #[tauri::command]
 pub(crate) async fn check_ytdlp_stable_update(
     window: WebviewWindow,
-    state: tauri::State<'_, super::DesktopState>,
+    state: tauri::State<'_, crate::desktop::DesktopState>,
 ) -> Result<String, String> {
     super::require_main(&window)?;
     let proxy = state.settings.lock().map_err(disk_error)?.proxy.clone();
@@ -400,7 +400,7 @@ pub(crate) async fn check_ytdlp_stable_update(
 #[tauri::command]
 pub(crate) async fn install_ytdlp_stable(
     window: WebviewWindow,
-    state: tauri::State<'_, super::DesktopState>,
+    state: tauri::State<'_, crate::desktop::DesktopState>,
     progress: IpcChannel<InstallProgress>,
 ) -> Result<YtdlpStatus, String> {
     let dir = directory(&window)?;
@@ -446,7 +446,7 @@ mod tests {
         let status = tauri::async_runtime::block_on(install(
             dir.path().to_owned(),
             progress,
-            super::super::ProxySettings::Auto,
+            crate::network::ProxySettings::Auto,
         ))
         .unwrap();
         assert!(matches!(status.stable, BundledYtdlpStatus::Ready { .. }));
