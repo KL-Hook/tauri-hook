@@ -178,9 +178,12 @@ fn browser_profiles(browser: Browser, root: &Path) -> Vec<BrowserProfile> {
             && !value.contains('$')
             && (!cfg!(windows) || !value.contains('%'))
             && cookie_database(browser, path).is_some()
+            // Compare as Path so the same profile is not duplicated when it is
+            // found both via profiles.ini (mixed `/` separators) and a directory
+            // scan (native `\` separators) on Windows.
             && !profiles
                 .iter()
-                .any(|profile: &BrowserProfile| profile.value == value)
+                .any(|profile: &BrowserProfile| Path::new(&profile.value) == Path::new(value))
         {
             let folder = path
                 .file_name()
