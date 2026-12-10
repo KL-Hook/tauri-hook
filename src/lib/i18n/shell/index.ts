@@ -11,12 +11,6 @@ import { pt } from "./pt";
 import { ru } from "./ru";
 import { ar } from "./ar";
 import { hi } from "./hi";
-import { tr } from "./tr";
-import { vi } from "./vi";
-import { th } from "./th";
-import { id } from "./id";
-import { it } from "./it";
-import { nl } from "./nl";
 import type { ShellMessages } from "./types";
 
 export const translations = {
@@ -32,12 +26,6 @@ export const translations = {
   "ru": ru,
   "ar": ar,
   "hi": hi,
-  "tr": tr,
-  "vi": vi,
-  "th": th,
-  "id": id,
-  "it": it,
-  "nl": nl,
 } satisfies Record<LanguageCode, ShellMessages>;
 
 export type { ShellMessages } from "./types";

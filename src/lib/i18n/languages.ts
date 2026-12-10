@@ -21,12 +21,6 @@ export const languages = [
   { code: "ru", flag: "🇷🇺", name: "Русский", locales: ["ru"] },
   { code: "ar", flag: "🇸🇦", name: "العربية", locales: ["ar"] },
   { code: "hi", flag: "🇮🇳", name: "हिन्दी", locales: ["hi"] },
-  { code: "tr", flag: "🇹🇷", name: "Türkçe", locales: ["tr"] },
-  { code: "vi", flag: "🇻🇳", name: "Tiếng Việt", locales: ["vi"] },
-  { code: "th", flag: "🇹🇭", name: "ไทย", locales: ["th"] },
-  { code: "id", flag: "🇮🇩", name: "Bahasa Indonesia", locales: ["id"] },
-  { code: "it", flag: "🇮🇹", name: "Italiano", locales: ["it"] },
-  { code: "nl", flag: "🇳🇱", name: "Nederlands", locales: ["nl"] },
 ] as const;
 
 export type LanguageCode = (typeof languages)[number]["code"];

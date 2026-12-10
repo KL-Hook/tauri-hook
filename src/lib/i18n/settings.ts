@@ -109,10 +109,4 @@ export const colorSchemeMessages = {
   ru: ["Цветовая схема", "Нейтральная", "Камень", "Цинк", "Серо-лиловая", "Оливковая", "Туман", "Серо-коричневая"],
   ar: ["نظام الألوان", "محايد", "حجري", "زنك", "بنفسجي رمادي", "زيتوني", "ضبابي", "بني رمادي"],
   hi: ["रंग योजना", "तटस्थ", "पत्थरीला", "जस्ता", "धूसर बैंगनी", "जैतूनी", "धुंधला", "धूसर भूरा"],
-  tr: ["Renk düzeni", "Nötr", "Taş", "Çinko", "Soluk mor", "Zeytin", "Sis", "Gri kahve"],
-  vi: ["Bảng màu", "Trung tính", "Xám đá", "Xám kẽm", "Tím xám", "Ô liu", "Xám sương", "Nâu xám"],
-  th: ["ชุดสี", "เทากลาง", "เทาหิน", "เทาสังกะสี", "ม่วงอมเทา", "เขียวมะกอก", "เทาหมอก", "น้ำตาลอมเทา"],
-  id: ["Skema warna", "Netral", "Batu", "Seng", "Ungu kelabu", "Zaitun", "Kabut", "Cokelat kelabu"],
-  it: ["Palette", "Neutro", "Pietra", "Zinco", "Malva", "Oliva", "Nebbia", "Tortora"],
-  nl: ["Kleurenschema", "Neutraal", "Steen", "Zink", "Mauve", "Olijf", "Mist", "Taupe"],
 } as const satisfies Record<LanguageCode, readonly [string, string, string, string, string, string, string, string]>;

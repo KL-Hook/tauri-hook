@@ -21,12 +21,6 @@ fn labels(language: &str) -> Option<TrayLabels> {
         "ru" => ("Показать / Скрыть", "Выход"),
         "ar" => ("إظهار / إخفاء", "خروج"),
         "hi" => ("दिखाएँ / छिपाएँ", "बंद करें"),
-        "tr" => ("Göster / Gizle", "Çıkış"),
-        "vi" => ("Hiện / Ẩn", "Thoát"),
-        "th" => ("แสดง / ซ่อน", "ออก"),
-        "id" => ("Tampilkan / Sembunyikan", "Keluar"),
-        "it" => ("Mostra / Nascondi", "Esci"),
-        "nl" => ("Tonen / Verbergen", "Afsluiten"),
         _ => return None,
     };
     Some(TrayLabels { toggle, quit })
