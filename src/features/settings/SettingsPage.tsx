@@ -21,6 +21,7 @@ import {
 } from "@/lib/i18n";
 import { colorSchemes, isColorScheme, speedLimits, type ColorScheme, type ProxySettings } from "./model";
 import type { useDesktopSettings } from "./useDesktopSettings";
+import { UpdateSection, updateMessages } from "@/features/updates/UpdateSection";
 
 function ColorSchemeSettings({ colorScheme, onColorSchemeChange, language }: {
   colorScheme: ColorScheme;
@@ -425,6 +426,9 @@ export function SettingsPage({ language, colorScheme, onColorSchemeChange, onLan
             />
           </SettingsSection>
         )}
+        <SettingsSection title={updateMessages[language].title}>
+          <UpdateSection language={language} />
+        </SettingsSection>
       </div>
     </main>
   );

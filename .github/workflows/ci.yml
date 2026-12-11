@@ -76,22 +76,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # - platform: linux-x64
-          #   runner: ubuntu-24.04
-          #   target: x86_64-unknown-linux-gnu
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
           - platform: windows-x64
             runner: windows-2022
             target: x86_64-pc-windows-msvc
-          # - platform: macos-arm64
-          #   runner: macos-15
-          #   target: aarch64-apple-darwin
-          #   dmg_name: QT-Hook-Mac-Apple-Silicon.dmg
-          #   dmg_arch: arm64
-          # - platform: macos-intel
-          #   runner: macos-15-intel
-          #   target: x86_64-apple-darwin
-          #   dmg_name: QT-Hook-Mac-Intel.dmg
-          #   dmg_arch: x86_64
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            dmg_name: QT-Hook-Mac-Apple-Silicon.dmg
+            dmg_arch: arm64
+          - platform: macos-intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            dmg_name: QT-Hook-Mac-Intel.dmg
+            dmg_arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -142,18 +142,24 @@ jobs:
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Build Linux packages
         if: runner.os == 'Linux'
-        run: bun run tauri build --ci --target "$RUST_TARGET" --bundles deb,appimage -- --locked
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bun run tauri build --ci --target "$RUST_TARGET" --bundles deb,appimage --config src-tauri/tauri.release.conf.json -- --locked
       - name: Stage Linux packages
         if: runner.os == 'Linux'
         run: |
           shopt -s nullglob
           deb=(src-tauri/target/"$RUST_TARGET"/release/bundle/deb/*.deb)
           appimage=(src-tauri/target/"$RUST_TARGET"/release/bundle/appimage/*.AppImage)
+          appimage_sig=(src-tauri/target/"$RUST_TARGET"/release/bundle/appimage/*.AppImage.sig)
           [[ ${#deb[@]} -eq 1 && -s "${deb[0]}" ]]
           [[ ${#appimage[@]} -eq 1 && -s "${appimage[0]}" ]]
+          [[ ${#appimage_sig[@]} -eq 1 && -s "${appimage_sig[0]}" ]]
           mkdir -p release-assets
           cp "${deb[0]}" release-assets/QT-Hook-Linux.deb
           install -m 755 "${appimage[0]}" release-assets/QT-Hook-Linux.AppImage
+          cp "${appimage_sig[0]}" release-assets/QT-Hook-Linux.AppImage.sig
       - name: Build and check the Linux Flatpak
         if: runner.os == 'Linux' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
         env:
@@ -196,18 +202,24 @@ jobs:
           '
       - name: Build Windows installers
         if: runner.os == 'Windows'
-        run: bun run tauri build --ci --target "$RUST_TARGET" --bundles nsis,msi --no-sign -- --locked
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bun run tauri build --ci --target "$RUST_TARGET" --bundles nsis,msi --config src-tauri/tauri.release.conf.json -- --locked
       - name: Stage Windows installers
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $nsis = @(Get-ChildItem -Path "src-tauri/target/$env:RUST_TARGET/release/bundle/nsis" -Filter '*-setup.exe' -File)
           $msi = @(Get-ChildItem -Path "src-tauri/target/$env:RUST_TARGET/release/bundle/msi" -Filter '*.msi' -File)
+          $sig = @(Get-ChildItem -Path "src-tauri/target/$env:RUST_TARGET/release/bundle/nsis" -Filter '*-setup.exe.sig' -File)
           if ($nsis.Count -ne 1 -or $nsis[0].Length -eq 0) { throw 'Expected one nonempty NSIS installer' }
           if ($msi.Count -ne 1 -or $msi[0].Length -eq 0) { throw 'Expected one nonempty MSI installer' }
+          if ($sig.Count -ne 1 -or $sig[0].Length -eq 0) { throw 'Expected one nonempty NSIS signature' }
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
           Copy-Item -LiteralPath $nsis[0].FullName -Destination release-assets/QT-Hook-Windows-Setup.exe
           Copy-Item -LiteralPath $msi[0].FullName -Destination release-assets/QT-Hook-Windows.msi
+          Copy-Item -LiteralPath $sig[0].FullName -Destination release-assets/QT-Hook-Windows-Setup.exe.sig
       - name: Smoke-test Windows install and startup
         if: runner.os == 'Windows'
         shell: pwsh
@@ -246,7 +258,7 @@ jobs:
           fi
           work=$(mktemp -d "$RUNNER_TEMP/qt-hook-smoke.XXXXXX")
           mount="$work/mount"
-          installed="$work/Applications/tauri-hook.app"
+          installed="$work/Applications/QT-Hook.app"
           pid=''
           mounted=false
           cleanup() {
@@ -260,7 +272,7 @@ jobs:
           mkdir -p "$mount" "$work/Applications"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "${images[0]}"
           mounted=true
-          ditto "$mount/tauri-hook.app" "$installed"
+          ditto "$mount/QT-Hook.app" "$installed"
           hdiutil detach "$mount"
           mounted=false
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$installed/Contents/Info.plist")
@@ -298,6 +310,42 @@ jobs:
           pattern: packages-*
           path: release-assets
           merge-multiple: true
+      - name: Generate updater manifest
+        working-directory: release-assets
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          version = tag.removeprefix("v").split("+")[0]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          mapping = {
+              "QT-Hook-Windows-Setup.exe": "windows-x86_64",
+              "QT-Hook-Linux.AppImage": "linux-x86_64",
+          }
+          platforms = {}
+          for asset, platform in mapping.items():
+              sig = pathlib.Path(asset + ".sig")
+              if sig.is_file() and pathlib.Path(asset).is_file():
+                  platforms[platform] = {
+                      "signature": sig.read_text().strip(),
+                      "url": f"{base}/{asset}",
+                  }
+          if not platforms:
+              raise SystemExit("no updater artifacts found")
+          manifest = {
+              "version": version,
+              "notes": "See the release notes for details.",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          pathlib.Path("latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+          PY
+          cat latest.json
       - name: Verify and upload individual release assets
         working-directory: release-assets
         shell: bash
@@ -309,13 +357,16 @@ jobs:
         run: |
           set -euo pipefail
           packages=(
-            # QT-Hook-Mac-Apple-Silicon.dmg
-            # QT-Hook-Mac-Intel.dmg
+            QT-Hook-Mac-Apple-Silicon.dmg
+            QT-Hook-Mac-Intel.dmg
             QT-Hook-Windows.msi
             QT-Hook-Windows-Setup.exe
-            # QT-Hook-Linux.deb
-            # QT-Hook-Linux.flatpak
-            # QT-Hook-Linux.AppImage
+            QT-Hook-Windows-Setup.exe.sig
+            QT-Hook-Linux.deb
+            QT-Hook-Linux.flatpak
+            QT-Hook-Linux.AppImage
+            QT-Hook-Linux.AppImage.sig
+            latest.json
           )
           for package in "${packages[@]}"; do
             if [[ ! -s "$package" ]]; then

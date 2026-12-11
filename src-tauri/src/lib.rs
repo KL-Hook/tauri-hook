@@ -24,6 +24,15 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+/// Opens an allowlisted GitHub page in the system browser.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/") {
+        return Err("Unsupported link".into());
+    }
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|error| error.to_string())
+}
+
 fn save_window_size(app: &AppHandle) {
     if let Some(size) = app.try_state::<SavedWindowSize>()
         && let Err(error) = size.save(app)
@@ -69,6 +78,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
@@ -183,6 +194,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            open_external,
             download::get_download_preview,
             download_auth::get_download_auth_settings,
             download_auth::reset_download_auth_settings,

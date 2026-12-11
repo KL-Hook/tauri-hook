@@ -36,6 +36,17 @@ const ARCHIVE_SHA256: &str = if cfg!(windows) {
     "193960db91431a4be5b039ec511060783b455daf18bc8ea0755d689b649106a8"
 };
 
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 fn version_dir(dir: &Path, digest: &str) -> PathBuf {
     dir.join("ffmpeg").join(digest)
 }
@@ -53,7 +64,7 @@ pub(super) fn bundled_status() -> SystemBinary {
     {
         return SystemBinary::Missing;
     }
-    let dir = Path::new("/usr/lib/tauri-hook/ffmpeg");
+    let dir = Path::new("/usr/lib/QT-Hook/ffmpeg");
     let path = dir.join(FFMPEG);
     if !path.is_file() {
         return SystemBinary::Missing;
@@ -94,8 +105,10 @@ fn extract_archive(archive: &Path, staging: &Path) -> Result<(), String> {
             if relative != FFMPEG && relative != FFPROBE {
                 continue;
             }
-            let mut output = fs::File::create(staging.join(relative)).map_err(|e| e.to_string())?;
+            let target = staging.join(relative);
+            let mut output = fs::File::create(&target).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut output).map_err(|e| e.to_string())?;
+            make_executable(&target)?;
         }
     } else {
         let file = fs::File::open(archive).map_err(|e| e.to_string())?;
@@ -119,8 +132,10 @@ fn extract_archive(archive: &Path, staging: &Path) -> Result<(), String> {
             if relative != FFMPEG && relative != FFPROBE {
                 continue;
             }
-            let mut output = fs::File::create(staging.join(relative)).map_err(|e| e.to_string())?;
+            let target = staging.join(relative);
+            let mut output = fs::File::create(&target).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut output).map_err(|e| e.to_string())?;
+            make_executable(&target)?;
         }
     }
     if probe_version(staging).is_none() {
@@ -148,6 +163,7 @@ pub(crate) async fn install_ffmpeg(
         .app_local_data_dir()
         .map_err(|e| e.to_string())?;
     let mutation = dependencies::Mutation::start()?;
+    let _ = progress.send(InstallProgress::DownloadingUnknown);
     let client = reqwest::Client::builder()
         .user_agent("QT-Hook")
         .build()
@@ -182,8 +198,9 @@ pub(crate) async fn install_ffmpeg(
         fs::create_dir_all(&versions).map_err(|e| e.to_string())?;
         let installed = tempfile::tempdir_in(&versions).map_err(|e| e.to_string())?;
         for name in [FFMPEG, FFPROBE] {
-            fs::copy(temporary.path().join(name), installed.path().join(name))
-                .map_err(|e| e.to_string())?;
+            let target = installed.path().join(name);
+            fs::copy(temporary.path().join(name), &target).map_err(|e| e.to_string())?;
+            make_executable(&target)?;
         }
         fs::create_dir_all(destination.parent().unwrap()).map_err(|e| e.to_string())?;
         crate::release::atomic_commit(installed.path(), &destination)?;
@@ -208,6 +225,16 @@ pub(crate) async fn check_ffmpeg_update(window: WebviewWindow) -> Result<bool, S
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn marks_installed_binaries_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ffmpeg");
+        fs::write(&path, b"binary").unwrap();
+        make_executable(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+    }
 
     #[test]
     fn previously_installed_ffmpeg_is_still_resolved() {

@@ -152,7 +152,7 @@ export function useDependencies(native: boolean) {
   async function installFfmpeg(fallback: string) {
     setFfmpegBusy(true);
     setFfmpegError(undefined);
-    setFfmpegProgress(undefined);
+    setFfmpegProgress({ phase: "downloading_unknown" });
     const progress = new IpcChannel<InstallProgress>(setFfmpegProgress);
     try {
       const status = await invoke<SystemStatus>("install_ffmpeg", { progress });

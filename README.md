@@ -1,12 +1,12 @@
 # QT-Hook 项目文档
 
-> 桌面端视频下载工具 `tauri-hook`。基于 Tauri 2 + Rust 后端 + React/TypeScript 前端，使用 yt-dlp 下载、FFmpeg 合并/转码，提供多语言界面、系统托盘、代理与依赖管理。
+> 桌面端视频下载工具 `QT-Hook`。基于 Tauri 2 + Rust 后端 + React/TypeScript 前端，使用 yt-dlp 下载、FFmpeg 合并/转码，提供多语言界面、系统托盘、代理与依赖管理。
 >
 > 本文档是项目的单一事实来源，供开发者与 AI 协作者快速理解全貌、定位代码并正确执行开发/调试/维护操作。文中所有命令均在仓库根目录 `/home/hook/桌面/hook/tauri-hook` 下执行，除非另有说明。
 
-- 版本：`0.1.0-beta.3`（`src-tauri/tauri.conf.json`）
+- 版本：`0.1.1`（`src-tauri/tauri.conf.json`）
 - 应用标识：`top.hook`
-- 产品名：`tauri-hook`，窗口标题：`QT-Hook`
+- 产品名：`QT-Hook`，窗口标题：`QT-Hook`
 - 文档生成日期：2026-12-10
 
 ---
@@ -394,7 +394,7 @@ bun run build:deb lite -- --debug
 | `ytdlp` | 仅 yt-dlp | — |
 | `ffmpeg` | 仅 FFmpeg + FFprobe | — |
 
-附件名与包内 `/usr/lib/tauri-hook/edition` 记录构建类型。Lite 与 Full 使用相同包名版本，可作为同一 GitHub Release 的两个附件。
+附件名与包内 `/usr/lib/QT-Hook/edition` 记录构建类型。Lite 与 Full 使用相同包名版本，可作为同一 GitHub Release 的两个附件。
 
 ### 7.2 交叉构建内置 yt-dlp
 
@@ -415,8 +415,8 @@ bun run tauri build --config src-tauri/tauri.sidecar.conf.json --target <目标�
 # 1. 更新 src-tauri/tauri.conf.json 的 version 并提交
 # 2. 推送分支与标签（标签与版本一致）
 git push origin main
-git tag v0.1.0-beta.3
-git push origin v0.1.0-beta.3
+git tag v0.1.1
+git push origin v0.1.1
 # 3. 在 GitHub Releases 检查草稿，确认两架构安装包后 Publish release
 ```
 

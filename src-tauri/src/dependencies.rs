@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_system_ffmpeg_without_adjacent_ffprobe() {
+    fn probe_ffprobe_rejects_unusable_binary() {
         let dir = tempfile::tempdir().unwrap();
         let ffmpeg = dir.path().join(Dependency::Ffmpeg.program());
         fs::write(&ffmpeg, "dummy").unwrap();
@@ -507,8 +507,16 @@ fn resolve_system(dependency: Dependency) -> SystemBinary {
         .map(PathBuf::from),
     );
     #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local).join("Microsoft/WinGet/Links"));
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Microsoft/WinGet/Links"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            dirs.push(PathBuf::from(profile).join("scoop/shims"));
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            dirs.push(PathBuf::from(program_data).join("chocolatey/bin"));
+        }
     }
     // Ignore relative PATH entries and probe each absolute candidate only once.
     let mut seen = std::collections::HashSet::new();
@@ -518,15 +526,7 @@ fn resolve_system(dependency: Dependency) -> SystemBinary {
         if !path.is_file() || !seen.insert(path.clone()) {
             continue;
         }
-        if let Some(version) = system_version(&path, dependency)
-            && (dependency != Dependency::Ffmpeg
-                || probe_ffprobe(&path.with_file_name(if cfg!(windows) {
-                    "ffprobe.exe"
-                } else {
-                    "ffprobe"
-                }))
-                .is_some())
-        {
+        if let Some(version) = system_version(&path, dependency) {
             return SystemBinary::Ready { path, version };
         }
         first_failure.get_or_insert(path);

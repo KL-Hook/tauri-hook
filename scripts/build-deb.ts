@@ -45,11 +45,11 @@ try {
       await Bun.$`chmod 0755 ${program}`.quiet();
       const version = run([program, "-version"]);
       if (!version.startsWith(`${name} version `)) throw new Error(`Unexpected version output: ${name}`);
-      files[`/usr/lib/tauri-hook/ffmpeg/${name}`] = program;
+      files[`/usr/lib/QT-Hook/ffmpeg/${name}`] = program;
     }
     const notices = resolve(input, "notices");
     for (const entry of await readdir(notices, { withFileTypes: true })) {
-      if (entry.isFile()) files[`/usr/share/doc/tauri-hook/ffmpeg/${entry.name}`] = resolve(notices, entry.name);
+      if (entry.isFile()) files[`/usr/share/doc/QT-Hook/ffmpeg/${entry.name}`] = resolve(notices, entry.name);
     }
   }
   const liteRoot = resolve("src-tauri/binaries/lite-build");
@@ -57,7 +57,7 @@ try {
   const marker = profile === "lite" ? resolve(liteRoot, "edition") : resolve(staging, "edition");
   const markerContents = `${profile}\n`;
   if (await Bun.file(marker).text().catch(() => "") !== markerContents) await Bun.write(marker, markerContents);
-  files["/usr/lib/tauri-hook/edition"] = marker;
+  files["/usr/lib/QT-Hook/edition"] = marker;
 
   // Keep the config file and all bundled resource paths stable for Cargo caching.
   const configPath = resolve("src-tauri/binaries/build-deb.conf.json");

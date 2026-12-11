@@ -49,7 +49,7 @@ pub(crate) async fn download_verified(
         hash.update(&chunk);
         progress(total.map(|total| ((size.saturating_mul(100) / total.max(1)).min(99)) as u8));
     }
-    progress(None);
+    progress(Some(100));
     let actual = hex_digest(hash);
     if actual != expected.to_ascii_lowercase() {
         return Err(format!("{stage}: SHA-256 mismatch"));

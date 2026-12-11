@@ -1,5 +1,5 @@
 import { Clapperboard, Download, RefreshCw } from "lucide-react";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import type { LanguageCode } from "@/lib/i18n";
 import { getDependencyMessages } from "./messages";
@@ -40,6 +40,15 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
     { id: "ytdlp", name: "yt-dlp", description: t.engine, icon: Download, color: "bg-orange-600" },
     { id: "ffmpeg", name: "FFmpeg", description: t.media, icon: Clapperboard, color: "bg-emerald-700" },
   ] as const;
+  const githubLinks = {
+    ytdlp: "https://github.com/yt-dlp/yt-dlp",
+    ffmpeg: "https://github.com/FFmpeg-Builds/FFmpeg-Builds",
+  } as const;
+
+  function openGithub(url: string) {
+    if (native) void invoke("open_external", { url });
+    else window.open(url, "_blank", "noopener,noreferrer");
+  }
 
   return (
     <main hidden={!active} className="@container min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
@@ -54,8 +63,14 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
             : system.status === "ready" ? system.version : sys[system.status];
           const managedLabel = !managed ? (native && !sourceError[id] ? t.checking : t.pending)
             : managed.status === "ready" ? managed.version : managed.status === "missing" ? t.notInstalled : t.unavailable;
-          const activeVersion = selectedSystem ? systemLabel : id === "ytdlp" ? label(snapshot?.selected ?? "bundled") : current?.source === "bundled" && bundled?.status === "ready" ? bundled.version : managedLabel;
-          const hasVersion = ![t.pending, t.checking, t.unavailable, t.notInstalled, t.missing, sys.missing, sys.unavailable].includes(activeVersion);
+          const selectedChannel = snapshot?.selected ?? "bundled";
+          const ffmpegVersion = selectedSystem
+            ? system?.status === "ready" ? system.version : undefined
+            : current?.source === "bundled"
+              ? bundled?.status === "ready" ? bundled.version : undefined
+              : managed?.status === "ready" ? managed.version : undefined;
+          const activeVersion = id === "ytdlp" ? label(selectedChannel) : ffmpegVersion;
+          const hasVersion = id === "ytdlp" ? snapshot?.[selectedChannel]?.status === "ready" : ffmpegVersion !== undefined;
           return (
             <section key={name} aria-label={name} className="rounded-2xl border bg-card p-4 text-card-foreground">
               <header className="flex items-center gap-3 border-b pb-3">
@@ -204,7 +219,16 @@ export function DependenciesPage({ language, active }: { language: LanguageCode;
                       <Button className="ml-auto" size="sm" variant="outline" disabled={locked} onClick={() => void refreshSource(id, "system")}>{sys.use}</Button>
                     )}
                   </div>
-                  {system?.status === "ready" && <p className="truncate text-xs text-muted-foreground" title={system.path}>{system.path}</p>}
+                  {system?.status === "ready" && (
+                    <button
+                      type="button"
+                      onClick={() => openGithub(githubLinks[id])}
+                      title={system.path}
+                      className="w-fit truncate text-left text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                    >
+                      {githubLinks[id]}
+                    </button>
+                  )}
                   {sourceError[id] && <p role="alert" className="text-xs text-destructive">{sys.failed}</p>}
                 </li>
                 {id === "ytdlp" && error !== undefined && (
