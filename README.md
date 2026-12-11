@@ -4,7 +4,7 @@
 >
 > 本文档是项目的单一事实来源，供开发者与 AI 协作者快速理解全貌、定位代码并正确执行开发/调试/维护操作。文中所有命令均在仓库根目录 `/home/hook/桌面/hook/tauri-hook` 下执行，除非另有说明。
 
-- 版本：`0.1.1`（`src-tauri/tauri.conf.json`）
+- 版本：`0.1.2`（`src-tauri/tauri.conf.json`）
 - 应用标识：`top.hook`
 - 产品名：`QT-Hook`，窗口标题：`QT-Hook`
 - 文档生成日期：2026-12-10
@@ -415,8 +415,8 @@ bun run tauri build --config src-tauri/tauri.sidecar.conf.json --target <目标�
 # 1. 更新 src-tauri/tauri.conf.json 的 version 并提交
 # 2. 推送分支与标签（标签与版本一致）
 git push origin main
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.2
+git push origin v0.1.2
 # 3. 在 GitHub Releases 检查草稿，确认两架构安装包后 Publish release
 ```
 

@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-use tauri::{Manager, WebviewWindow, ipc::Channel};
+use tauri::{WebviewWindow, ipc::Channel};
 
 const ACTIVE: &str = "ffmpeg-current";
 const FFMPEG: &str = if cfg!(windows) {
@@ -76,6 +76,21 @@ pub(super) fn bundled_status() -> SystemBinary {
 }
 
 pub(super) fn managed_status(dir: &Path) -> SystemBinary {
+    match managed_status_in(dir) {
+        SystemBinary::Missing => {
+            // Older builds kept managed FFmpeg at the app data root.
+            if let Some(root) = dir.parent().and_then(Path::parent)
+                && root != dir
+            {
+                return managed_status_in(root);
+            }
+            SystemBinary::Missing
+        }
+        status => status,
+    }
+}
+
+fn managed_status_in(dir: &Path) -> SystemBinary {
     let Ok(digest) = fs::read_to_string(dir.join(ACTIVE)) else {
         return SystemBinary::Missing;
     };
@@ -158,10 +173,7 @@ pub(crate) async fn install_ffmpeg(
     progress: Channel<dependencies::InstallProgress>,
 ) -> Result<DependencySourceStatus, String> {
     super::require_main(&window)?;
-    let dir = window
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?;
+    let dir = dependencies::directory(&window)?;
     let mutation = dependencies::Mutation::start()?;
     let _ = progress.send(InstallProgress::DownloadingUnknown);
     let client = reqwest::Client::builder()
@@ -214,10 +226,7 @@ pub(crate) async fn install_ffmpeg(
 #[tauri::command]
 pub(crate) async fn check_ffmpeg_update(window: WebviewWindow) -> Result<bool, String> {
     super::require_main(&window)?;
-    let dir = window
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?;
+    let dir = dependencies::directory(&window)?;
     Ok(!matches!(managed_status(&dir), SystemBinary::Ready { .. }))
 }
 
