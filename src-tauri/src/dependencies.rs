@@ -22,6 +22,26 @@ const NAME: &str = if cfg!(windows) {
 } else {
     "qt-hook-yt-dlp"
 };
+const YTDLP_VERSION: &str = "2026.12.06";
+const YTDLP_ASSET: &str = if cfg!(windows) {
+    "yt-dlp.exe"
+} else if cfg!(target_os = "macos") {
+    "yt-dlp_macos"
+} else if cfg!(target_arch = "aarch64") {
+    "yt-dlp_linux_aarch64"
+} else {
+    "yt-dlp_linux"
+};
+const YTDLP_SHA256: &str = match (
+    cfg!(windows),
+    cfg!(target_os = "macos"),
+    cfg!(target_arch = "aarch64"),
+) {
+    (true, _, _) => "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5",
+    (false, true, _) => "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417",
+    (false, false, true) => "08f4e51c5b8ed97db1a9ee4b0a30d4865472223f8ebb8684dc343f726e2cac31",
+    _ => "babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046",
+};
 
 fn bundled_path() -> Option<PathBuf> {
     Some(
@@ -142,7 +162,24 @@ pub(crate) async fn get_ytdlp_status(window: WebviewWindow) -> Result<YtdlpStatu
 #[tauri::command]
 pub(crate) async fn check_ytdlp_stable_update(window: WebviewWindow) -> Result<String, String> {
     super::require_main(&window)?;
-    crate::release::reject_unsigned_online_operation()
+    let client = reqwest::Client::builder()
+        .user_agent("QT-Hook")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let release =
+        crate::release::latest(&client, "yt-dlp/yt-dlp", "yt-dlp release metadata").await?;
+    if !crate::release::valid_version_tag(&release.tag_name) || release.tag_name != YTDLP_VERSION {
+        return Err("yt-dlp stable release is not pinned".into());
+    }
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == YTDLP_ASSET)
+        .ok_or("yt-dlp stable asset unavailable")?;
+    if crate::release::asset_digest(asset).as_deref() != Some(YTDLP_SHA256) {
+        return Err("yt-dlp stable asset is not pinned".into());
+    }
+    Ok(release.tag_name)
 }
 
 #[tauri::command]
@@ -150,9 +187,47 @@ pub(crate) async fn install_ytdlp_stable(
     window: WebviewWindow,
     progress: IpcChannel<()>,
 ) -> Result<YtdlpStatus, String> {
+    let dir = directory(&window)?;
+    let mutation = Mutation::start()?;
     super::require_main(&window)?;
-    drop(progress);
-    crate::release::reject_unsigned_online_operation()
+    let client = reqwest::Client::builder()
+        .user_agent("QT-Hook")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let release =
+        crate::release::latest(&client, "yt-dlp/yt-dlp", "yt-dlp release metadata").await?;
+    if !crate::release::valid_version_tag(&release.tag_name) || release.tag_name != YTDLP_VERSION {
+        return Err("yt-dlp stable release is not pinned".into());
+    }
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == YTDLP_ASSET)
+        .ok_or("yt-dlp stable asset unavailable")?;
+    if crate::release::asset_digest(asset).as_deref() != Some(YTDLP_SHA256) {
+        return Err("yt-dlp stable asset is not pinned".into());
+    }
+    let url = format!(
+        "https://github.com/yt-dlp/yt-dlp/releases/download/{}/{}",
+        release.tag_name, YTDLP_ASSET
+    );
+    let temporary =
+        crate::release::download_verified(&client, &url, &dir, YTDLP_SHA256, "yt-dlp download")
+            .await?;
+    let target = dir.join(NAME);
+    crate::release::atomic_commit(&temporary, &target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).map_err(disk_error)?;
+    }
+    if !matches!(probe(&target), BundledYtdlpStatus::Ready { .. }) {
+        return Err("yt-dlp stable executable verification failed".into());
+    }
+    save_channel(&dir, Channel::Stable)?;
+    let _ = progress.send(());
+    drop(mutation);
+    Ok(status(&dir))
 }
 
 #[tauri::command]

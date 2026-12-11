@@ -2,8 +2,13 @@ name: CI macOS
 
 on:
   push:
-    branches:
-      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -28,13 +33,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
       - name: Run frontend tests
-        run: bun test tests
+        run: bun run test
       - name: Check TypeScript and build frontend
         run: |
-          bun run --bun tsc -p scripts/tsconfig.json --noEmit
+          bun run typecheck
           bun run build
 
   native:
@@ -50,9 +61,19 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: aarch64-apple-darwin
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-
       - name: Set up native Rust toolchain
         run: |
           rustup toolchain install "stable-$RUST_TARGET" --profile minimal --component rustfmt --component clippy

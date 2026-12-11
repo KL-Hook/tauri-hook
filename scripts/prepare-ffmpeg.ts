@@ -14,12 +14,16 @@ const targets: Record<string, { platform: string; sha256: string }> = {
     platform: "linuxarm64",
     sha256: "83b648ad57ed69d2d2ff7bd535df5e1e0fe8f25b5d834c3e293749cec2abb8b6",
   },
+  "x86_64-pc-windows-msvc": {
+    platform: "win64",
+    sha256: "54138c869a3221648afc4d0f1b08b636b2f201c18b77cfd7d2cebd8f76ce0570",
+  },
 };
 const locked = targets[target];
 if (!locked) throw new Error(`Unsupported FFmpeg target: ${target}`);
 const { platform, sha256: expected } = locked;
 const archiveRoot = `${build}-${platform}-gpl`;
-const asset = `${archiveRoot}.tar.xz`;
+const asset = `${archiveRoot}.${platform === "win64" ? "zip" : "tar.xz"}`;
 const releaseUrl = `https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${releaseTag}/${asset}`;
 
 const root = resolve("src-tauri/binaries/ffmpeg", target);
@@ -51,8 +55,11 @@ if (!(await Bun.file(archive).exists()) || await sha256(archive) !== expected) {
 
 const staging = await mkdtemp(resolve(root, ".extract-"));
 try {
-  const result = Bun.spawnSync(["tar", "-xJf", archive, "--strip-components=2", "-C", staging,
-    `${archiveRoot}/bin/ffmpeg`, `${archiveRoot}/bin/ffprobe`], { stderr: "inherit" });
+  const result = platform === "win64"
+    ? Bun.spawnSync(["tar", "-xf", archive, "--strip-components=2", "-C", staging,
+      `${archiveRoot}/bin/ffmpeg.exe`, `${archiveRoot}/bin/ffprobe.exe`], { stderr: "inherit" })
+    : Bun.spawnSync(["tar", "-xJf", archive, "--strip-components=2", "-C", staging,
+      `${archiveRoot}/bin/ffmpeg`, `${archiveRoot}/bin/ffprobe`], { stderr: "inherit" });
   if (result.exitCode !== 0) throw new Error("Could not extract FFmpeg release executables");
   const notices = resolve(staging, "notices");
   await mkdir(notices);
@@ -60,9 +67,10 @@ try {
   const license = Bun.spawnSync(["tar", "-xJf", archive, "-O", `${archiveRoot}/LICENSE.txt`]);
   if (license.exitCode !== 0 || license.stdout.length === 0) throw new Error("Could not extract FFmpeg license");
   await Bun.write(licenseCopy, license.stdout);
-  for (const name of ["ffmpeg", "ffprobe"]) {
+  const executableNames = platform === "win64" ? ["ffmpeg.exe", "ffprobe.exe"] : ["ffmpeg", "ffprobe"];
+  for (const name of executableNames) {
     const binary = resolve(staging, name);
-    await chmod(binary, 0o755);
+    if (platform !== "win64") await chmod(binary, 0o755);
     const probe = Bun.spawnSync([binary, "-version"]);
     if (probe.exitCode !== 0 || !probe.stdout.toString().startsWith(`${name} version `)) throw new Error(`${name} executable verification failed`);
   }
@@ -70,7 +78,7 @@ try {
     `FFmpeg binary archive: ${releaseUrl}\nRelease tag: ${releaseTag}\nSHA-256: ${expected}\nSource: https://github.com/FFmpeg-Builds/FFmpeg-Builds\n\n` +
     "This is a GPL build. The license text is included alongside these notices. See the linked project for build instructions. " +
     "Review upstream redistribution requirements before publishing.\n");
-  const files = ["ffmpeg", "ffprobe"];
+  const files = executableNames;
   const lines = [];
   for (const name of files) {
     const digest = await sha256(resolve(staging, name));

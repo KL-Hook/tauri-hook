@@ -3,8 +3,67 @@
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
+const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) async fn download_verified(
+    client: &reqwest::Client,
+    url: &str,
+    directory: &Path,
+    expected: &str,
+    stage: &str,
+) -> Result<PathBuf, String> {
+    if !valid_digest(expected) {
+        return Err("Invalid pinned SHA-256".into());
+    }
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let mut response = request(client.get(url), stage).await?;
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_ASSET_BYTES)
+    {
+        return Err("Release asset is too large".into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("{stage}: {}", e.without_url()))?
+    {
+        size += chunk.len() as u64;
+        if size > MAX_ASSET_BYTES {
+            return Err("Release asset is too large".into());
+        }
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        hash.update(&chunk);
+    }
+    let actual = hex_digest(hash);
+    if actual != expected.to_ascii_lowercase() {
+        return Err(format!("{stage}: SHA-256 mismatch"));
+    }
+    file.into_temp_path()
+        .keep()
+        .map_err(|e| e.error.to_string())
+}
+
+pub(crate) fn atomic_commit(source: &Path, target: &Path) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    if target.exists() {
+        fs::remove_file(target).map_err(|e| e.to_string())?;
+    }
+    fs::rename(source, target).map_err(|e| e.to_string())
+}
 
 #[derive(Deserialize)]
 pub(crate) struct Release {

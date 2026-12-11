@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "bun test tests",
+    "typecheck": "tsc --noEmit && bun run --bun tsc -p scripts/tsconfig.json --noEmit",
+    "lint": "bun run typecheck",
     "preview": "vite preview",
     "tauri": "tauri",
     "build:deb": "bun run scripts/build-deb.ts",
