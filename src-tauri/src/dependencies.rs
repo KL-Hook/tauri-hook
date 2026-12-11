@@ -1,13 +1,23 @@
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+};
+use std::{
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
 };
 use tauri::{Manager, WebviewWindow, ipc::Channel as IpcChannel};
+
+#[derive(Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(crate) enum InstallProgress {
+    Downloading { percent: u8 },
+    DownloadingUnknown,
+    Extracting,
+    Verifying,
+}
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -93,7 +103,8 @@ fn preferred_channels(preferred: Channel) -> [Channel; 2] {
 fn status(dir: &Path) -> YtdlpStatus {
     let bundled = bundled_path().map_or(BundledYtdlpStatus::Unavailable, |path| probe(&path));
     let stable = probe(&dir.join(NAME));
-    let selected = preferred_channels(channel(dir))
+    let preference = channel(dir);
+    let selected = preferred_channels(preference)
         .into_iter()
         .find(|candidate| {
             let status = match candidate {
@@ -102,21 +113,12 @@ fn status(dir: &Path) -> YtdlpStatus {
             };
             matches!(status, BundledYtdlpStatus::Ready { .. })
         })
-        .unwrap_or(Channel::Stable);
+        .unwrap_or(preference);
     YtdlpStatus {
         bundled,
         stable,
         selected,
     }
-}
-
-pub(crate) fn directory(window: &WebviewWindow) -> Result<PathBuf, String> {
-    super::require_main(window)?;
-    window
-        .path()
-        .app_local_data_dir()
-        .map(|path| path.join("dependencies/yt-dlp"))
-        .map_err(|error| error.to_string())
 }
 
 static MUTATING: AtomicBool = AtomicBool::new(false);
@@ -133,6 +135,15 @@ impl Drop for Mutation {
     fn drop(&mut self) {
         MUTATING.store(false, Ordering::Release);
     }
+}
+
+pub(crate) fn directory(window: &WebviewWindow) -> Result<PathBuf, String> {
+    super::require_main(window)?;
+    window
+        .path()
+        .app_local_data_dir()
+        .map(|path| path.join("dependencies/yt-dlp"))
+        .map_err(|error| error.to_string())
 }
 
 fn disk_error(error: impl std::fmt::Display) -> String {
@@ -185,10 +196,11 @@ pub(crate) async fn check_ytdlp_stable_update(window: WebviewWindow) -> Result<S
 #[tauri::command]
 pub(crate) async fn install_ytdlp_stable(
     window: WebviewWindow,
-    progress: IpcChannel<()>,
+    progress: IpcChannel<InstallProgress>,
 ) -> Result<YtdlpStatus, String> {
-    let dir = directory(&window)?;
     let mutation = Mutation::start()?;
+    let _ = progress.send(InstallProgress::DownloadingUnknown);
+    let dir = directory(&window)?;
     super::require_main(&window)?;
     let client = reqwest::Client::builder()
         .user_agent("QT-Hook")
@@ -211,9 +223,21 @@ pub(crate) async fn install_ytdlp_stable(
         "https://github.com/yt-dlp/yt-dlp/releases/download/{}/{}",
         release.tag_name, YTDLP_ASSET
     );
-    let temporary =
-        crate::release::download_verified(&client, &url, &dir, YTDLP_SHA256, "yt-dlp download")
-            .await?;
+    let temporary = crate::release::download_verified(
+        &client,
+        &url,
+        &dir,
+        YTDLP_SHA256,
+        "yt-dlp download",
+        |percent| {
+            let event = percent.map_or(InstallProgress::DownloadingUnknown, |percent| {
+                InstallProgress::Downloading { percent }
+            });
+            let _ = progress.send(event);
+        },
+    )
+    .await?;
+    let _ = progress.send(InstallProgress::Verifying);
     let target = dir.join(NAME);
     crate::release::atomic_commit(&temporary, &target)?;
     #[cfg(unix)]
@@ -225,7 +249,6 @@ pub(crate) async fn install_ytdlp_stable(
         return Err("yt-dlp stable executable verification failed".into());
     }
     save_channel(&dir, Channel::Stable)?;
-    let _ = progress.send(());
     drop(mutation);
     Ok(status(&dir))
 }
@@ -267,6 +290,21 @@ mod tests {
         assert!(matches!(channel(dir.path()), Channel::Stable));
         save_channel(dir.path(), Channel::Bundled).unwrap();
         assert!(matches!(channel(dir.path()), Channel::Bundled));
+    }
+
+    #[test]
+    fn rejects_system_ffmpeg_without_adjacent_ffprobe() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = dir.path().join(Dependency::Ffmpeg.program());
+        fs::write(&ffmpeg, "dummy").unwrap();
+        assert!(
+            probe_ffprobe(&ffmpeg.with_file_name(if cfg!(windows) {
+                "ffprobe.exe"
+            } else {
+                "ffprobe"
+            }))
+            .is_none()
+        );
     }
 
     #[cfg(unix)]
@@ -389,12 +427,13 @@ pub(super) fn probe_output_line(
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
 ) -> Option<String> {
     use std::io::{Read, Seek};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     let mut output = tempfile::tempfile().ok()?;
     let mut command = Command::new(path);
-    command.stdin(Stdio::null()).stderr(Stdio::null());
+    command.stdin(Stdio::null());
     command.stdout(output.try_clone().ok()?);
+    command.stderr(output.try_clone().ok()?);
     command.args(args);
     #[cfg(windows)]
     {
@@ -479,7 +518,15 @@ fn resolve_system(dependency: Dependency) -> SystemBinary {
         if !path.is_file() || !seen.insert(path.clone()) {
             continue;
         }
-        if let Some(version) = system_version(&path, dependency) {
+        if let Some(version) = system_version(&path, dependency)
+            && (dependency != Dependency::Ffmpeg
+                || probe_ffprobe(&path.with_file_name(if cfg!(windows) {
+                    "ffprobe.exe"
+                } else {
+                    "ffprobe"
+                }))
+                .is_some())
+        {
             return SystemBinary::Ready { path, version };
         }
         first_failure.get_or_insert(path);

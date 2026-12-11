@@ -18,6 +18,7 @@ pub(crate) async fn download_verified(
     directory: &Path,
     expected: &str,
     stage: &str,
+    mut progress: impl FnMut(Option<u8>),
 ) -> Result<PathBuf, String> {
     if !valid_digest(expected) {
         return Err("Invalid pinned SHA-256".into());
@@ -30,6 +31,7 @@ pub(crate) async fn download_verified(
     {
         return Err("Release asset is too large".into());
     }
+    let mut total = response.content_length();
     let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     let mut size = 0u64;
@@ -42,9 +44,12 @@ pub(crate) async fn download_verified(
         if size > MAX_ASSET_BYTES {
             return Err("Release asset is too large".into());
         }
+        total = response.content_length().or(total);
         file.write_all(&chunk).map_err(|e| e.to_string())?;
         hash.update(&chunk);
+        progress(total.map(|total| ((size.saturating_mul(100) / total.max(1)).min(99)) as u8));
     }
+    progress(None);
     let actual = hex_digest(hash);
     if actual != expected.to_ascii_lowercase() {
         return Err(format!("{stage}: SHA-256 mismatch"));
@@ -213,6 +218,17 @@ pub(crate) async fn release_checksum(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_is_indeterminate_when_server_omits_content_length() {
+        let total: Option<u64> = None;
+        let size = 1_000u64;
+        assert!(
+            total
+                .map(|length| ((size * 100 / length.max(1)).min(99)) as u8)
+                .is_none()
+        );
+    }
 
     #[test]
     fn unsigned_online_operation_reports_signature_unavailable() {

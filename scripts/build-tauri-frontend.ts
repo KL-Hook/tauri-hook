@@ -1,9 +1,13 @@
+import process from "node:process";
 import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Buffer } from "node:buffer";
 
-// Build away from dist so unchanged assets keep the timestamps Cargo tracks.
 const output = "dist";
+if (process.env.TAURI_SKIP_FRONTEND_BUILD === "1" && await Bun.file(join(output, "index.html")).exists()) {
+  console.log("Using prebuilt frontend assets from dist.");
+  process.exit(0);
+}
 const staging = await mkdtemp(".tauri-frontend-");
 const candidate = join(staging, "dist");
 const backup = join(staging, "previous");

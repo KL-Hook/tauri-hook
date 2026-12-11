@@ -1,4 +1,6 @@
-use super::dependencies::{self, Dependency, DependencySourceStatus, SystemBinary};
+use super::dependencies::{
+    self, Dependency, DependencySourceStatus, InstallProgress, SystemBinary,
+};
 use std::{
     fs,
     io::Write,
@@ -138,13 +140,14 @@ fn save_active(dir: &Path, digest: &str) -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn install_ffmpeg(
     window: WebviewWindow,
-    progress: Channel<()>,
+    progress: Channel<dependencies::InstallProgress>,
 ) -> Result<DependencySourceStatus, String> {
     super::require_main(&window)?;
     let dir = window
         .path()
         .app_local_data_dir()
         .map_err(|e| e.to_string())?;
+    let mutation = dependencies::Mutation::start()?;
     let client = reqwest::Client::builder()
         .user_agent("QT-Hook")
         .build()
@@ -152,15 +155,28 @@ pub(crate) async fn install_ffmpeg(
     let url = format!(
         "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/{RELEASE_TAG}/{ASSET}"
     );
-    let archive =
-        crate::release::download_verified(&client, &url, &dir, ARCHIVE_SHA256, "FFmpeg download")
-            .await?;
+    let archive = crate::release::download_verified(
+        &client,
+        &url,
+        &dir,
+        ARCHIVE_SHA256,
+        "FFmpeg download",
+        |percent| {
+            let event = percent.map_or(InstallProgress::DownloadingUnknown, |percent| {
+                InstallProgress::Downloading { percent }
+            });
+            let _ = progress.send(event);
+        },
+    )
+    .await?;
+    let _ = progress.send(InstallProgress::Verifying);
     let destination = version_dir(&dir, ARCHIVE_SHA256);
     if probe_version(&destination).is_none() {
         if destination.exists() {
             fs::remove_dir_all(&destination).map_err(|e| e.to_string())?;
         }
         let temporary = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
+        let _ = progress.send(InstallProgress::Extracting);
         extract_archive(&archive, temporary.path())?;
         let versions = dir.join("ffmpeg");
         fs::create_dir_all(&versions).map_err(|e| e.to_string())?;
@@ -174,7 +190,7 @@ pub(crate) async fn install_ffmpeg(
     }
     save_active(&dir, ARCHIVE_SHA256)?;
     let _ = fs::remove_file(&archive);
-    let _ = progress.send(());
+    drop(mutation);
     Ok(dependencies::source_status(&dir, Dependency::Ffmpeg))
 }
 

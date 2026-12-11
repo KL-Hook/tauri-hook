@@ -10,7 +10,6 @@ import type {
 } from "./types";
 import { signatureUnavailableError } from "./messages";
 
-/** Dependency source selection plus yt-dlp and FFmpeg operations for the dependencies page. */
 export function useDependencies(native: boolean) {
   const [ffmpegBusy, setFfmpegBusy] = useState(false);
   const [ffmpegProgress, setFfmpegProgress] = useState<InstallProgress>();
@@ -153,6 +152,7 @@ export function useDependencies(native: boolean) {
   async function installFfmpeg(fallback: string) {
     setFfmpegBusy(true);
     setFfmpegError(undefined);
+    setFfmpegProgress(undefined);
     const progress = new IpcChannel<InstallProgress>(setFfmpegProgress);
     try {
       const status = await invoke<SystemStatus>("install_ffmpeg", { progress });
